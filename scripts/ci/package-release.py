@@ -28,7 +28,15 @@ with tempfile.TemporaryDirectory(prefix="hookd-release-") as work:
     )
     extracted = root / "extracted"
     shutil.unpack_archive(archive, extracted)
+    for doc in ("LICENSE", "NOTICE", "README.md"):
+        if not (extracted / name / doc).is_file():
+            raise SystemExit(f"missing {doc} in extracted archive")
     exe = extracted / name / Path(binary).name
+    if not exe.is_file():
+        raise SystemExit(f"missing {exe.name} in extracted archive")
+    if platform.startswith("freebsd-") and not sys.platform.startswith("freebsd"):
+        raise SystemExit(0)
+
     actual = subprocess.check_output([exe, "--version"], text=True, timeout=30).strip()
     expected = f"mcp-hookd {version}"
     if actual != expected:
