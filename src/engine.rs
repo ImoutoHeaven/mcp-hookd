@@ -4073,7 +4073,7 @@ mod tests {
             },
             false,
         );
-        let path = dir.path().join("subs.json");
+        let path = dir.path().join("state/subs.json");
         let (store, _) = StateStore::open(path.clone()).unwrap();
         store
             .save(&PersistedState {
@@ -4115,7 +4115,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_snapshots_preserve_the_latest_runtime_state() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("subs.json");
+        let path = dir.path().join("state/subs.json");
         let quotas = test_quotas();
         let engine = HookdEngine::new(
             base_config(
@@ -4181,7 +4181,7 @@ mod tests {
         })
         .await;
         let directory = tempfile::TempDir::new().unwrap();
-        let path = directory.path().join("subs.json");
+        let path = directory.path().join("state/subs.json");
         let quotas = test_quotas();
         let engine = HookdEngine::new(
             base_config(
@@ -4264,7 +4264,9 @@ mod tests {
             quotas.max_global_deliveries = 1;
             let engine = HookdEngine::new(
                 base_config(
-                    directory.path().join(format!("lease-{scenario}.json")),
+                    directory
+                        .path()
+                        .join(format!("state/lease-{scenario}.json")),
                     Profile::Sep3415,
                     None,
                     Some(IngestConfig {
@@ -4402,7 +4404,7 @@ mod tests {
         quotas.max_global_deliveries = 1;
         let engine = HookdEngine::new(
             base_config(
-                directory.path().join("subs.json"),
+                directory.path().join("state/subs.json"),
                 Profile::Sep3415,
                 None,
                 Some(IngestConfig {
@@ -4507,7 +4509,7 @@ mod tests {
         let quotas = test_quotas();
         let engine = HookdEngine::new(
             base_config(
-                directory.path().join("subs.json"),
+                directory.path().join("state/subs.json"),
                 Profile::Sep3415,
                 None,
                 Some(IngestConfig {
@@ -4619,7 +4621,7 @@ mod tests {
                 base_config(
                     directory
                         .path()
-                        .join(format!("ordered-{recreation_first}.json")),
+                        .join(format!("state/ordered-{recreation_first}.json")),
                     Profile::Sep3415,
                     None,
                     Some(IngestConfig {
@@ -4751,7 +4753,7 @@ mod tests {
         })
         .await;
         let directory = tempfile::TempDir::new().unwrap();
-        let path = directory.path().join("subs.json");
+        let path = directory.path().join("state/subs.json");
         let quotas = test_quotas();
         let engine = HookdEngine::new(
             base_config(
@@ -4834,7 +4836,7 @@ mod tests {
         })
         .await;
         let directory = tempfile::TempDir::new().unwrap();
-        let path = directory.path().join("subs.json");
+        let path = directory.path().join("state/subs.json");
         let quotas = test_quotas();
         let engine = HookdEngine::new(
             base_config(
@@ -4939,9 +4941,9 @@ mod tests {
         let directory = tempfile::TempDir::new().unwrap();
         for fail_write in [false, true] {
             let path = directory.path().join(if fail_write {
-                "failure.json"
+                "state/failure.json"
             } else {
-                "cancel.json"
+                "state/cancel.json"
             });
             let quotas = test_quotas();
             let engine = HookdEngine::new(
@@ -5069,7 +5071,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             None,
             Some(IngestConfig {
@@ -5227,7 +5229,7 @@ mod tests {
 
         // Under chatgpt profile, missing unsubscribe is idempotent Ok(()).
         let cfg_cgpt = base_config(
-            dir.path().join("subs_cgpt.json"),
+            dir.path().join("state/subs_cgpt.json"),
             Profile::Chatgpt,
             None,
             Some(IngestConfig {
@@ -5281,7 +5283,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Chatgpt,
             None,
             Some(IngestConfig {
@@ -5417,7 +5419,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             Some(UpstreamConfig {
                 url: up_url.clone(),
@@ -5636,7 +5638,7 @@ mod tests {
 
             let dir = tempfile::TempDir::new().unwrap();
             let cfg = base_config(
-                dir.path().join("subs.json"),
+                dir.path().join("state/subs.json"),
                 profile,
                 Some(UpstreamConfig {
                     url: up_url,
@@ -5778,7 +5780,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             None,
             Some(IngestConfig {
@@ -6003,7 +6005,7 @@ mod tests {
         })
         .await;
         let directory = tempfile::TempDir::new().unwrap();
-        let path = directory.path().join("subscriptions.json");
+        let path = directory.path().join("state/subscriptions.json");
         let (engine, sub) = delegated_refresh_fixture(path.clone(), check_url).await;
         let response = engine
             .subscribe(&refresh_caller("ref-b"), delegated_refresh_request(&sub))
@@ -6069,7 +6071,7 @@ mod tests {
         for fail_write in [false, true] {
             let path = directory
                 .path()
-                .join(format!("subscriptions-{fail_write}.json"));
+                .join(format!("state/subscriptions-{fail_write}.json"));
             let (engine, sub) = delegated_refresh_fixture(path.clone(), check_url.clone()).await;
             let (release, writer) = hold_store_writes(&engine.store);
             let caller = refresh_caller("ref-b");
@@ -6152,9 +6154,11 @@ mod tests {
             })
             .await;
             let directory = tempfile::TempDir::new().unwrap();
-            let (engine, sub) =
-                delegated_refresh_fixture(directory.path().join("subscriptions.json"), check_url)
-                    .await;
+            let (engine, sub) = delegated_refresh_fixture(
+                directory.path().join("state/subscriptions.json"),
+                check_url,
+            )
+            .await;
             let delivery = if path == "delivery" {
                 let checking = Arc::clone(&engine);
                 let checked_sub = Arc::clone(&sub);
@@ -6248,7 +6252,7 @@ mod tests {
         .await;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let state_path = dir.path().join("subs.json");
+        let state_path = dir.path().join("state/subs.json");
         let (store, _) = StateStore::open(state_path.clone()).unwrap();
         let k_ok = SubscriptionKey::new(
             "aref_ok",
@@ -6507,7 +6511,9 @@ mod tests {
             }
             let engine = HookdEngine::new(
                 base_config(
-                    directory.path().join(format!("scenario-{scenario}.json")),
+                    directory
+                        .path()
+                        .join(format!("state/scenario-{scenario}.json")),
                     Profile::Sep3415,
                     Some(UpstreamConfig {
                         url: url.clone(),
@@ -6715,7 +6721,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             Some(UpstreamConfig {
                 url: up_url,
@@ -6731,7 +6737,7 @@ mod tests {
             None,
         );
         let cfg_for_budget = Config {
-            state_path: dir.path().join("budget.json"),
+            state_path: dir.path().join("state/budget.json"),
             ..cfg.clone()
         };
         let quotas = test_quotas();
@@ -6843,7 +6849,7 @@ mod tests {
     async fn upstream_admission_caps_gaps_and_rejects_cancelled_or_inactive_consumers() {
         let dir = tempfile::TempDir::new().unwrap();
         let config = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Chatgpt,
             None,
             Some(IngestConfig {
@@ -6918,7 +6924,7 @@ mod tests {
             spawn_tls_callback(|_headers, _body| async { (StatusCode::OK, b"{}".to_vec()) }).await;
         let dir = tempfile::TempDir::new().unwrap();
         let config = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Chatgpt,
             None,
             Some(IngestConfig {
@@ -6999,7 +7005,7 @@ mod tests {
         engine.shutdown().await.unwrap();
 
         let config = base_config(
-            dir.path().join("budget.json"),
+            dir.path().join("state/budget.json"),
             Profile::Chatgpt,
             None,
             Some(IngestConfig {
@@ -7067,7 +7073,7 @@ mod tests {
     async fn enqueue_polled_batch_atomic_byte_lease_all_or_nothing() {
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             None,
             Some(IngestConfig {
@@ -7181,7 +7187,7 @@ mod tests {
         .await;
         let directory = tempfile::TempDir::new().unwrap();
         let config = base_config(
-            directory.path().join("subs.json"),
+            directory.path().join("state/subs.json"),
             Profile::Sep3415,
             Some(UpstreamConfig {
                 url,
@@ -7335,7 +7341,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let cfg = base_config(
-            dir.path().join("subs.json"),
+            dir.path().join("state/subs.json"),
             Profile::Sep3415,
             Some(UpstreamConfig {
                 url: up_url,
@@ -7540,7 +7546,7 @@ mod tests {
         quotas.retry_base_ms = 20;
         let engine = HookdEngine::new(
             base_config(
-                dir.path().join("subs.json"),
+                dir.path().join("state/subs.json"),
                 Profile::Sep3415,
                 Some(UpstreamConfig {
                     url: up_url,
@@ -7619,7 +7625,7 @@ mod tests {
         let pools = MemoryPools::from_quotas(&quotas);
         let engine = HookdEngine::new(
             base_config(
-                dir.path().join("subs.json"),
+                dir.path().join("state/subs.json"),
                 Profile::Sep3415,
                 None,
                 Some(IngestConfig {
@@ -7763,7 +7769,7 @@ mod tests {
         .await;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let state_path = dir.path().join("subs.json");
+        let state_path = dir.path().join("state/subs.json");
         let make_cfg = || {
             base_config(
                 state_path.clone(),
@@ -7918,7 +7924,7 @@ mod tests {
         };
 
         let cfg = base_config(
-            dir.path().join("subscriptions.json"),
+            dir.path().join("state/subscriptions.json"),
             Profile::Sep3415,
             None,
             Some(IngestConfig {

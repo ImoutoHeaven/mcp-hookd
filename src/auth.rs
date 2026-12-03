@@ -11,15 +11,13 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_AUTH_CHECK_RESP_BYTES: usize = 4 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const LOCK_MAP_PRUNE_THRESHOLD: usize = 256;
-
-static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedAuth {
@@ -116,12 +114,10 @@ impl AuthContextClient {
             .pool_idle_timeout(Duration::from_secs(15));
 
         let http = if config.check_url.scheme() == "https" {
-            INSTALL_CRYPTO_PROVIDER.call_once(|| {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            });
+            let roots = crate::outbound::load_native_root_store()?;
+            let tls_config = crate::outbound::build_tls_client_config(roots)?;
             let https = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .map_err(|e| format!("cannot load native TLS root certificates: {e}"))?
+                .with_tls_config(tls_config)
                 .https_only()
                 .enable_http1()
                 .build();

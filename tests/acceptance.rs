@@ -447,7 +447,7 @@ async fn acceptance_1_protocol_facade_passthrough_origin_and_emit_stream() {
     let cb = MockTlsCallbackServer::start(standard_challenge_responder).await;
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Chatgpt,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),
@@ -871,7 +871,7 @@ async fn acceptance_2_delegated_auth_isolation_narrow_scope_revocation_and_start
 
     let cb = MockTlsCallbackServer::start(standard_challenge_responder).await;
     let dir = TempDir::new().unwrap();
-    let state_path = dir.path().join("subscriptions.json");
+    let state_path = dir.path().join("state/subscriptions.json");
 
     let make_cfg = |reverify_secs: u64| {
         base_config(
@@ -1181,7 +1181,7 @@ async fn acceptance_3_secure_callbacks_verification_redirect_dual_secret_and_410
 
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         None,
         Some(IngestConfig {
@@ -1250,7 +1250,7 @@ async fn acceptance_3_secure_callbacks_verification_redirect_dual_secret_and_410
     // 2. 302 redirect callback fails verification with CallbackEndpointError (-32027)
     let dir2 = TempDir::new().unwrap();
     let cfg2 = base_config(
-        dir2.path().join("s2.json"),
+        dir2.path().join("state/s2.json"),
         Profile::Sep3415,
         None,
         Some(IngestConfig {
@@ -1525,7 +1525,7 @@ async fn acceptance_4_poll_fallback_slow_consumer_drop_and_budget_isolation() {
 
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),
@@ -1712,7 +1712,7 @@ async fn acceptance_5_burst_dropped_slow_without_suspending_or_blocking_healthy_
 
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         None,
         Some(IngestConfig {
@@ -1827,7 +1827,7 @@ async fn acceptance_5_burst_dropped_slow_without_suspending_or_blocking_healthy_
 async fn acceptance_local_protocol_version_negotiation() {
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Chatgpt,
         None,
         Some(IngestConfig {
@@ -1893,7 +1893,7 @@ async fn acceptance_local_protocol_version_negotiation() {
 async fn acceptance_6_no_upstream_discover_wire_shape_session_guards_and_root_404() {
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Chatgpt,
         None,
         Some(IngestConfig {
@@ -2049,7 +2049,7 @@ async fn acceptance_6_no_upstream_discover_wire_shape_session_guards_and_root_40
     .await;
     let dir2 = TempDir::new().unwrap();
     let cfg_priv = base_config(
-        dir2.path().join("subscriptions.json"),
+        dir2.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         None,
         Some(IngestConfig {
@@ -2094,7 +2094,7 @@ async fn passthrough_response_obeys_proxy_byte_budget() {
     .await;
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),
@@ -2141,7 +2141,7 @@ async fn shutdown_closes_inflight_http_before_returning() {
     .await;
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),
@@ -2190,7 +2190,7 @@ async fn unsubscribe_retry_persists_removal_after_transient_io_failure() {
     let callback = MockTlsCallbackServer::start(standard_challenge_responder).await;
     for profile in [Profile::Sep3415, Profile::Chatgpt] {
         let directory = TempDir::new().unwrap();
-        let state_path = directory.path().join("subscriptions.json");
+        let state_path = directory.path().join("state/subscriptions.json");
         let backup_path = directory.path().join("subscriptions.saved");
         let config = base_config(
             state_path.clone(),
@@ -2340,7 +2340,7 @@ async fn polling_respects_bootstrap_and_rejected_batch_delays() {
     let callback = MockTlsCallbackServer::start(standard_challenge_responder).await;
     let directory = TempDir::new().unwrap();
     let config = base_config(
-        directory.path().join("subscriptions.json"),
+        directory.path().join("state/subscriptions.json"),
         Profile::Sep3415,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{upstream_addr}/mcp")).unwrap(),
@@ -2561,7 +2561,7 @@ async fn acceptance_7_streaming_passthrough_stateless_responses_and_multiframe_h
 
     let dir = TempDir::new().unwrap();
     let cfg = base_config(
-        dir.path().join("subscriptions.json"),
+        dir.path().join("state/subscriptions.json"),
         Profile::Chatgpt,
         Some(UpstreamConfig {
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),

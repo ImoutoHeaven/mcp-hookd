@@ -323,32 +323,142 @@ fn default_dns_resolver() -> DnsResolver {
     })
 }
 
-fn build_tls_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
-    let mut cfg =
+pub(crate) fn build_tls_client_config(roots: RootCertStore) -> Result<ClientConfig, String> {
+    Ok(
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol config error: {e}"))?
             .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_no_client_auth(),
+    )
+}
+
+fn build_tls_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
+    let mut cfg = build_tls_client_config(roots)?;
     // Force HTTP/1.1 ALPN so servers never negotiate HTTP/2.
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
-fn load_native_root_store() -> Result<RootCertStore, String> {
-    let result = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(result.certs);
-    if added == 0 {
-        let detail = result
-            .errors
-            .into_iter()
-            .next()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "no certificates found".into());
-        return Err(format!("failed to load native root certificates: {detail}"));
+#[cfg(any(target_os = "android", test))]
+fn add_pem_file(roots: &mut RootCertStore, path: &std::path::Path) -> usize {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
     }
-    Ok(roots)
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    let mut added = 0usize;
+    for cert in CertificateDer::pem_slice_iter(&bytes).flatten() {
+        if roots.add(cert).is_ok() {
+            added += 1;
+        }
+    }
+    added
+}
+
+#[cfg(any(target_os = "android", test))]
+fn add_pem_dir(roots: &mut RootCertStore, dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut added = 0usize;
+    for entry in entries.flatten() {
+        added += add_pem_file(roots, &entry.path());
+    }
+    added
+}
+
+#[cfg(any(target_os = "android", test))]
+fn load_android_root_store_from(
+    cert_file: Option<&std::ffi::OsStr>,
+    cert_dir: Option<&std::ffi::OsStr>,
+    prefix: Option<&std::ffi::OsStr>,
+    system_dirs: &[&std::path::Path],
+) -> Result<RootCertStore, String> {
+    let cert_file = cert_file.filter(|v| !v.is_empty());
+    let cert_dir = cert_dir.filter(|v| !v.is_empty());
+    let mut roots = RootCertStore::empty();
+
+    if cert_file.is_some() || cert_dir.is_some() {
+        if let Some(file) = cert_file {
+            add_pem_file(&mut roots, std::path::Path::new(file));
+        }
+        if let Some(dirs) = cert_dir {
+            for dir in std::env::split_paths(dirs) {
+                if !dir.as_os_str().is_empty() {
+                    add_pem_dir(&mut roots, &dir);
+                }
+            }
+        }
+        if roots.is_empty() {
+            return Err(
+                "failed to load native root certificates: no valid certificates found in SSL_CERT_FILE/SSL_CERT_DIR"
+                    .into(),
+            );
+        }
+        return Ok(roots);
+    }
+
+    if let Some(prefix) = prefix.filter(|v| !v.is_empty()) {
+        let termux_bundle = std::path::Path::new(prefix).join("etc/tls/cert.pem");
+        add_pem_file(&mut roots, &termux_bundle);
+        if !roots.is_empty() {
+            return Ok(roots);
+        }
+    }
+
+    for dir in system_dirs {
+        add_pem_dir(&mut roots, dir);
+        if !roots.is_empty() {
+            return Ok(roots);
+        }
+    }
+
+    Err(
+        "failed to load native root certificates: no Android or Termux CA certificates found"
+            .into(),
+    )
+}
+
+pub(crate) fn load_native_root_store() -> Result<RootCertStore, String> {
+    #[cfg(target_os = "android")]
+    {
+        let cert_file = std::env::var_os("SSL_CERT_FILE");
+        let cert_dir = std::env::var_os("SSL_CERT_DIR");
+        let prefix = std::env::var_os("PREFIX");
+        load_android_root_store_from(
+            cert_file.as_deref(),
+            cert_dir.as_deref(),
+            prefix.as_deref(),
+            &[
+                std::path::Path::new("/apex/com.android.conscrypt/cacerts"),
+                std::path::Path::new("/system/etc/security/cacerts"),
+            ],
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let result = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(result.certs);
+        if added == 0 {
+            let detail = result
+                .errors
+                .into_iter()
+                .next()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no certificates found".into());
+            return Err(format!("failed to load native root certificates: {detail}"));
+        }
+        Ok(roots)
+    }
 }
 
 /// HTTPS connector that resolves DNS on every new connection, rejects any non-public IP,
@@ -1548,5 +1658,108 @@ mod tests {
             DeliveryOutcome::Transient(CallbackErrorReason::ConnectionRefused)
         );
         assert_eq!(dns_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn android_ca_loader_enforces_authoritative_env_overrides_and_fallback_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cert_a = rcgen::generate_simple_self_signed(vec!["ca-a.example".to_owned()])
+            .unwrap()
+            .cert
+            .pem();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["ca-b.example".to_owned()])
+            .unwrap()
+            .cert
+            .pem();
+        let cert_c = rcgen::generate_simple_self_signed(vec!["ca-c.example".to_owned()])
+            .unwrap()
+            .cert
+            .pem();
+
+        // Prepare Termux prefix bundle and two system CA directories.
+        let prefix = dir.path().join("prefix");
+        let termux_tls = prefix.join("etc/tls");
+        std::fs::create_dir_all(&termux_tls).unwrap();
+        std::fs::write(termux_tls.join("cert.pem"), &cert_a).unwrap();
+
+        let conscrypt = dir.path().join("conscrypt");
+        std::fs::create_dir_all(&conscrypt).unwrap();
+        // Android cacerts files carry trailing human-readable OpenSSL metadata; non-PEM files must be skipped.
+        std::fs::write(
+            conscrypt.join("12345678.0"),
+            format!("{cert_b}\nCertificate:\n    Data:\n        Version: 3\n"),
+        )
+        .unwrap();
+        std::fs::write(conscrypt.join("corrupt.0"), b"not a pem certificate").unwrap();
+        std::fs::create_dir(conscrypt.join("subdir")).unwrap();
+
+        let legacy_sys = dir.path().join("system_cacerts");
+        std::fs::create_dir_all(&legacy_sys).unwrap();
+        std::fs::write(legacy_sys.join("87654321.0"), &cert_c).unwrap();
+
+        let system_dirs = [conscrypt.as_path(), legacy_sys.as_path()];
+
+        // 1. Authoritative SSL_CERT_FILE fails closed when invalid/missing (never falls back).
+        let missing_file = dir.path().join("missing.pem");
+        let err = load_android_root_store_from(
+            Some(missing_file.as_os_str()),
+            None,
+            Some(prefix.as_os_str()),
+            &system_dirs,
+        )
+        .unwrap_err();
+        assert!(err.contains("SSL_CERT_FILE/SSL_CERT_DIR"), "{err}");
+
+        // 2. Authoritative SSL_CERT_FILE loads only that file when valid.
+        let custom_file = dir.path().join("custom.pem");
+        std::fs::write(&custom_file, &cert_c).unwrap();
+        let store = load_android_root_store_from(
+            Some(custom_file.as_os_str()),
+            None,
+            Some(prefix.as_os_str()),
+            &system_dirs,
+        )
+        .unwrap();
+        assert_eq!(store.len(), 1);
+
+        // 3. Authoritative SSL_CERT_DIR splits multiple directories and ignores corrupt entries.
+        let joined_dirs = std::env::join_paths([&conscrypt, &legacy_sys]).unwrap();
+        let store = load_android_root_store_from(
+            None,
+            Some(joined_dirs.as_os_str()),
+            Some(prefix.as_os_str()),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(store.len(), 2);
+
+        // 4. With no env overrides, $PREFIX/etc/tls/cert.pem takes priority over system dirs.
+        let store =
+            load_android_root_store_from(None, None, Some(prefix.as_os_str()), &system_dirs)
+                .unwrap();
+        assert_eq!(store.len(), 1);
+
+        // 5. Without $PREFIX bundle, falls back to Conscrypt first, then legacy system dir.
+        let store = load_android_root_store_from(None, None, None, &system_dirs).unwrap();
+        assert_eq!(store.len(), 1);
+
+        let empty_dir = dir.path().join("empty_conscrypt");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let store = load_android_root_store_from(
+            None,
+            None,
+            None,
+            &[empty_dir.as_path(), legacy_sys.as_path()],
+        )
+        .unwrap();
+        assert_eq!(store.len(), 1);
+
+        // 6. Zero certificates anywhere fails closed.
+        let err =
+            load_android_root_store_from(None, None, None, &[empty_dir.as_path()]).unwrap_err();
+        assert!(
+            err.contains("no Android or Termux CA certificates"),
+            "{err}"
+        );
     }
 }

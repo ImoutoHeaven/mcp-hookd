@@ -346,18 +346,12 @@ impl UpstreamClient {
         let authority = url_authority(&config.url)?;
         let origin_base = format!("{}://{authority}", config.url.scheme());
 
-        let mut root_store = rustls::RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = root_store.add(cert);
-        }
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("failed to configure TLS versions: {e}"))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        let root_store = if config.url.scheme() == "https" {
+            crate::outbound::load_native_root_store()?
+        } else {
+            rustls::RootCertStore::empty()
+        };
+        let tls_config = crate::outbound::build_tls_client_config(root_store)?;
 
         let mut http = HttpConnector::new();
         http.enforce_http(false);

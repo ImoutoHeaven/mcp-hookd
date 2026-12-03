@@ -488,10 +488,10 @@ fn build_http_client(is_https: bool) -> Result<EmitClient, String> {
         return Ok(EmitClient::Http(client));
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let roots = crate::outbound::load_native_root_store()?;
+    let tls_config = crate::outbound::build_tls_client_config(roots)?;
     let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|e| format!("failed to load native TLS roots: {e}"))?
+        .with_tls_config(tls_config)
         .https_only()
         .enable_http1()
         .build();

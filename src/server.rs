@@ -4474,7 +4474,7 @@ mod tests {
         let cfg = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             resource_path: "/mcp".into(),
-            state_path: dir.path().join("state.json"),
+            state_path: dir.path().join("state/state.json"),
             profile: Profile::Sep3415,
             inbound_tokens: vec![SecretString::new("inbound-secret-tok-1")],
             allowed_origins: Vec::new(),
