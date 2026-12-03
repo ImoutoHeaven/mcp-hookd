@@ -1376,13 +1376,6 @@ mod windows_platform {
         let user = ProcessUserSid::current()?;
         let elevated = is_elevated()?;
         let desc = owner_only_descriptor(&user.sddl_sid, false, elevated)?;
-        create_file_with_descriptor(path, &desc)
-    }
-
-    pub(super) fn create_file_with_descriptor(
-        path: &Path,
-        desc: &OwnedDescriptor,
-    ) -> io::Result<File> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: desc.0,
@@ -1847,16 +1840,15 @@ mod tests {
         let (store, _) = StateStore::open(path.clone()).unwrap();
         fs::remove_file(&path).unwrap();
 
-        let sid = windows_platform::current_sddl_sid().unwrap();
-        let sddl = format!(
-            "{}S:P(ML;;NWNR;;;ME)",
-            build_owner_only_sddl(&sid, false, false)
-        );
-        let desc = windows_platform::descriptor_from_sddl(&sddl).unwrap();
-        let mut file = windows_platform::create_file_with_descriptor(&path, &desc).unwrap();
+        let staged = dir.path().join("staged.json");
         let original = b"original state";
-        file.write_all(original).unwrap();
-        drop(file);
+        fs::write(&staged, original).unwrap();
+        fs::rename(staged, &path).unwrap();
+        let fixture_err = windows_platform::verify_existing_state_file(&path).unwrap_err();
+        assert!(
+            fixture_err.contains("High Mandatory Integrity Label"),
+            "unexpected fixture error: {fixture_err}"
+        );
 
         let err = store.save(&PersistedState::empty()).unwrap_err();
         assert!(err.contains("High Mandatory Integrity Label"), "{err}");
