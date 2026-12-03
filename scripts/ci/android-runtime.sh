@@ -20,6 +20,7 @@ test "$sdk" = 35
 test "$arch" = x86_64
 
 export TMPDIR="$1"
+umask 077
 chmod 700 "$TMPDIR" "$TMPDIR/unit-tests" "$TMPDIR/cli-tests" "$TMPDIR/acceptance-tests"
 
 run_suite() {
