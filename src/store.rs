@@ -403,7 +403,14 @@ fn ensure_state_dir(parent: &Path) -> Result<(), String> {
                 expected_uid
             ));
         }
-        if (meta.permissions().mode() & 0o777) != 0o700 {
+        let mode = meta.permissions().mode();
+        if mode & 0o1022 != 0 {
+            return Err(format!(
+                "state directory {} must not be sticky or writable by group or others; use a dedicated state directory",
+                parent.display()
+            ));
+        }
+        if mode & 0o777 != 0o700 {
             dir_file
                 .set_permissions(fs::Permissions::from_mode(0o700))
                 .map_err(|e| {
@@ -473,7 +480,7 @@ fn validate_target_path(path: &Path) -> Result<(), String> {
         Ok(meta) => {
             validate_existing_metadata(path, &meta)?;
             #[cfg(windows)]
-            windows_platform::validate_existing_path_links(path)?;
+            windows_platform::verify_existing_state_file(path)?;
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -984,13 +991,13 @@ mod windows_platform {
         Ok(())
     }
 
-    pub fn validate_existing_path_links(path: &Path) -> Result<(), String> {
+    pub fn verify_existing_state_file(path: &Path) -> Result<(), String> {
         let wpath = wide(path.as_os_str())
             .map_err(|e| format!("cannot inspect state_path {}: {e}", path.display()))?;
         let handle = unsafe {
             CreateFileW(
                 wpath.as_ptr(),
-                FILE_READ_ATTRIBUTES,
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -1009,9 +1016,7 @@ mod windows_platform {
             ));
         }
         let file = unsafe { File::from_raw_handle(handle) };
-        let info = query_handle_info(&file)
-            .map_err(|e| format!("cannot inspect state_path {}: {e}", path.display()))?;
-        validate_file_handle_info(path, &info)
+        verify_and_enforce_state_file_security(&file, path)
     }
 
     fn is_trusted_sid(candidate: PSID, current_user_sid: PSID) -> bool {
@@ -1300,112 +1305,65 @@ mod windows_platform {
             .map_err(|e| format!("cannot inspect state directory {}: {e}", dir.display()))?;
         validate_dir_handle_info(dir, &info)?;
 
-        let user = ProcessUserSid::current().map_err(|e| {
-            format!(
-                "cannot query process user SID for state directory {}: {e}",
-                dir.display()
-            )
-        })?;
-        let elevated = is_elevated().map_err(|e| {
-            format!(
-                "cannot query process elevation for state directory {}: {e}",
-                dir.display()
-            )
-        })?;
-        match inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true, elevated)
-            .map_err(|e| {
-                format!(
-                    "cannot inspect security descriptor on {}: {e}",
-                    dir.display()
-                )
-            })? {
-            HandleSecurityState::StrictProtected => Ok(()),
-            HandleSecurityState::UntrustedOwner => Err(format!(
-                "state directory {} is owned by an untrusted principal",
-                dir.display()
-            )),
-            HandleSecurityState::MissingHighIntegrityLabel => Err(format!(
-                "state directory {} lacks a High Mandatory Integrity Label required for elevated execution",
-                dir.display()
-            )),
-            HandleSecurityState::NeedsDaclTightening => {
-                tighten_dacl_for_same_object(dir, &info, &user.sddl_sid, true).map_err(|e| {
-                    format!(
-                        "cannot enforce protected owner-only DACL on state directory {}: {e}",
-                        dir.display()
-                    )
-                })?;
-                let recheck =
-                    inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true, elevated)
-                        .map_err(|e| {
-                            format!(
-                                "cannot re-verify security descriptor on state directory {}: {e}",
-                                dir.display()
-                            )
-                        })?;
-                if recheck != HandleSecurityState::StrictProtected {
-                    return Err(format!(
-                        "state directory {} failed protected DACL verification after tightening",
-                        dir.display()
-                    ));
-                }
-                Ok(())
-            }
-        }
+        verify_and_enforce_handle_security(&dir_file, dir, &info, true)
     }
 
     pub fn verify_and_enforce_state_file_security(file: &File, path: &Path) -> Result<(), String> {
         let info = query_handle_info(file)
             .map_err(|e| format!("cannot inspect open state file {}: {e}", path.display()))?;
         validate_file_handle_info(path, &info)?;
+        verify_and_enforce_handle_security(file, path, &info, false)
+    }
 
+    fn verify_and_enforce_handle_security(
+        file: &File,
+        path: &Path,
+        info: &BY_HANDLE_FILE_INFORMATION,
+        is_dir: bool,
+    ) -> Result<(), String> {
+        let kind = if is_dir { "directory" } else { "file" };
         let user = ProcessUserSid::current().map_err(|e| {
             format!(
-                "cannot query process user SID for state file {}: {e}",
+                "cannot query process user SID for state {kind} {}: {e}",
                 path.display()
             )
         })?;
         let elevated = is_elevated().map_err(|e| {
             format!(
-                "cannot query process elevation for state file {}: {e}",
+                "cannot query process elevation for state {kind} {}: {e}",
                 path.display()
             )
         })?;
-        match inspect_handle_security(file.as_raw_handle(), user.psid(), false, elevated).map_err(
-            |e| {
-                format!(
-                    "cannot inspect security descriptor on {}: {e}",
-                    path.display()
-                )
-            },
-        )? {
+        let inspect = || {
+            inspect_handle_security(file.as_raw_handle(), user.psid(), is_dir, elevated).map_err(
+                |e| {
+                    format!(
+                        "cannot inspect security descriptor on {}: {e}",
+                        path.display()
+                    )
+                },
+            )
+        };
+        match inspect()? {
             HandleSecurityState::StrictProtected => Ok(()),
             HandleSecurityState::UntrustedOwner => Err(format!(
-                "state file {} is owned by an untrusted principal",
+                "state {kind} {} is owned by an untrusted principal",
                 path.display()
             )),
             HandleSecurityState::MissingHighIntegrityLabel => Err(format!(
-                "state file {} lacks a High Mandatory Integrity Label required for elevated execution",
+                "state {kind} {} lacks a High Mandatory Integrity Label required for elevated execution",
                 path.display()
             )),
             HandleSecurityState::NeedsDaclTightening => {
-                tighten_dacl_for_same_object(path, &info, &user.sddl_sid, false).map_err(|e| {
+                tighten_dacl_for_same_object(path, info, &user.sddl_sid, is_dir).map_err(|e| {
                     format!(
-                        "cannot enforce protected owner-only DACL on state file {}: {e}",
+                        "cannot enforce protected DACL on state {kind} {}: {e}",
                         path.display()
                     )
                 })?;
-                let recheck =
-                    inspect_handle_security(file.as_raw_handle(), user.psid(), false, elevated)
-                        .map_err(|e| {
-                            format!(
-                                "cannot re-verify security descriptor on state file {}: {e}",
-                                path.display()
-                            )
-                        })?;
-                if recheck != HandleSecurityState::StrictProtected {
+                if inspect()? != HandleSecurityState::StrictProtected {
                     return Err(format!(
-                        "state file {} failed protected DACL verification after tightening",
+                        "state {kind} {} failed protected DACL verification after tightening",
                         path.display()
                     ));
                 }
@@ -1418,6 +1376,13 @@ mod windows_platform {
         let user = ProcessUserSid::current()?;
         let elevated = is_elevated()?;
         let desc = owner_only_descriptor(&user.sddl_sid, false, elevated)?;
+        create_file_with_descriptor(path, &desc)
+    }
+
+    pub(super) fn create_file_with_descriptor(
+        path: &Path,
+        desc: &OwnedDescriptor,
+    ) -> io::Result<File> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: desc.0,
@@ -1757,6 +1722,29 @@ mod tests {
         assert!(err.contains("symbolic link"), "unexpected error: {err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_shared_state_parent_before_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        for mode in [0o1755, 0o0770, 0o0702] {
+            let parent = root.path().join(mode.to_string());
+            fs::create_dir(&parent).unwrap();
+            let temp = parent.join(".subscriptions.json.tmp.sentinel");
+            fs::write(&temp, b"leave alone").unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+
+            let err = StateStore::open(parent.join("subscriptions.json")).unwrap_err();
+            assert!(err.contains("use a dedicated state directory"), "{err}");
+            assert_eq!(
+                fs::metadata(&parent).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+            assert_eq!(fs::read(&temp).unwrap(), b"leave alone");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_rejects_hard_links_and_validates_dacl_and_mic() {
@@ -1839,6 +1827,33 @@ mod tests {
                 "unexpected error: {save_err}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_elevated_save_rejects_existing_medium_state_file() {
+        if !windows_platform::is_elevated().unwrap() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state/subscriptions.json");
+        let (store, _) = StateStore::open(path.clone()).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let sid = windows_platform::current_sddl_sid().unwrap();
+        let sddl = format!(
+            "{}S:(ML;;NWNR;;;ME)",
+            build_owner_only_sddl(&sid, false, false)
+        );
+        let desc = windows_platform::descriptor_from_sddl(&sddl).unwrap();
+        let mut file = windows_platform::create_file_with_descriptor(&path, &desc).unwrap();
+        let original = b"original state";
+        file.write_all(original).unwrap();
+        drop(file);
+
+        let err = store.save(&PersistedState::empty()).unwrap_err();
+        assert!(err.contains("High Mandatory Integrity Label"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[tokio::test]
