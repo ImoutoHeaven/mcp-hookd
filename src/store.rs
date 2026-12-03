@@ -518,6 +518,15 @@ fn validate_existing_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), St
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "state file {} is owned by uid {}, expected {}",
+                path.display(),
+                meta.uid(),
+                expected_uid
+            ));
+        }
         if meta.nlink() > 1 {
             return Err(format!(
                 "state_path {} must not have multiple hard links",
@@ -536,16 +545,7 @@ fn read_state_file(path: &Path) -> Result<PersistedState, String> {
     validate_existing_metadata(path, &meta)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let expected_uid = unsafe { libc::geteuid() };
-        if meta.uid() != expected_uid {
-            return Err(format!(
-                "state file {} is owned by uid {}, expected {}",
-                path.display(),
-                meta.uid(),
-                expected_uid
-            ));
-        }
+        use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o777) != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|e| {
@@ -1745,6 +1745,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_a_target_owned_by_another_uid() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/subscriptions.json");
+        let (store, _) = StateStore::open(path.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+
+        let err = store.save(&PersistedState::empty()).unwrap_err();
+        assert!(err.contains("owned by uid 65534, expected 0"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_rejects_hard_links_and_validates_dacl_and_mic() {
@@ -1774,7 +1791,7 @@ mod tests {
         )
         .unwrap();
 
-        if elevated {
+        let (store, state_path) = if elevated {
             // Elevated processes must fail closed on pre-existing Medium-integrity objects.
             let err = StateStore::open(seeded).unwrap_err();
             assert!(
@@ -1795,18 +1812,7 @@ mod tests {
             let (store, _) = StateStore::open(state_path.clone()).unwrap();
             assert!(windows_platform::is_dir_already_strict_protected(&weak_high_dir).unwrap());
 
-            let linked = weak_high_dir.join("linked.json");
-            fs::hard_link(&state_path, &linked).unwrap();
-            let open_err = StateStore::open(state_path).unwrap_err();
-            assert!(
-                open_err.contains("hard links"),
-                "unexpected error: {open_err}"
-            );
-            let save_err = store.save(&PersistedState::empty()).unwrap_err();
-            assert!(
-                save_err.contains("hard links"),
-                "unexpected error: {save_err}"
-            );
+            (store, state_path)
         } else {
             // Non-elevated processes tighten pre-existing weak DACLs in place.
             assert!(!windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
@@ -1814,19 +1820,20 @@ mod tests {
             store.save(&PersistedState::empty()).unwrap();
             assert!(windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
 
-            let linked = precreated_dir.join("linked.json");
-            fs::hard_link(&seeded, &linked).unwrap();
-            let open_err = StateStore::open(seeded).unwrap_err();
-            assert!(
-                open_err.contains("hard links"),
-                "unexpected error: {open_err}"
-            );
-            let save_err = store.save(&PersistedState::empty()).unwrap_err();
-            assert!(
-                save_err.contains("hard links"),
-                "unexpected error: {save_err}"
-            );
-        }
+            (store, seeded)
+        };
+        let linked = state_path.with_file_name("linked.json");
+        fs::hard_link(&state_path, &linked).unwrap();
+        let open_err = StateStore::open(state_path).unwrap_err();
+        assert!(
+            open_err.contains("hard links"),
+            "unexpected error: {open_err}"
+        );
+        let save_err = store.save(&PersistedState::empty()).unwrap_err();
+        assert!(
+            save_err.contains("hard links"),
+            "unexpected error: {save_err}"
+        );
     }
 
     #[cfg(windows)]
@@ -1842,7 +1849,7 @@ mod tests {
 
         let sid = windows_platform::current_sddl_sid().unwrap();
         let sddl = format!(
-            "{}S:(ML;;NWNR;;;ME)",
+            "{}S:P(ML;;NWNR;;;ME)",
             build_owner_only_sddl(&sid, false, false)
         );
         let desc = windows_platform::descriptor_from_sddl(&sddl).unwrap();

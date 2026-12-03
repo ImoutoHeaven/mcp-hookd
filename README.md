@@ -90,7 +90,7 @@ HOOKD_PRODUCER_TOKEN="$HOOKD_INGEST_TOKEN" \
 | :--- | :--- | :--- | :--- |
 | `listen` | Yes | None | Bind socket address (`ip:port`). Must be a literal loopback IP (`127.0.0.0/8` or `[::1]`) whenever `auth_context` is configured. |
 | `resource_path` | No | `"/mcp"` | MCP endpoint path starting with `/`; cannot be `/`, `/healthz`, or `/v1/events`. |
-| `state_path` | Yes | None | Atomic JSON state file, up to 16 MiB. Use a dedicated parent directory. On Unix, the parent cannot be sticky or writable by group or others; an existing owned parent is tightened to `0700` and the file to `0600`; on Windows, access is restricted to the owner, SYSTEM, and Administrators. |
+| `state_path` | Yes | None | Atomic JSON state file, up to 16 MiB. Use a dedicated parent directory. On Unix, the store tightens an eligible owned parent to `0700` and the file to `0600`. It rejects sticky or group/world-writable parents. On Windows, access is limited to the owner, SYSTEM, and Administrators. |
 | `profile` | Yes | None | `"sep3415"` or `"chatgpt"`; selects JSON-RPC error codes, gap handling, and `webhook-id` derivation. |
 | `inbound_tokens` | Yes | None | Non-empty list of hop Bearer tokens required on `<resource_path>`; each token requires `>= 16` visible ASCII bytes (`0x21..=0x7E`). |
 | `allowed_origins` | No | `[]` | Additional `scheme://host[:port]` origins allowed on `<resource_path>` and `passthrough_prefixes` alongside local `http` loopback/bound-port origins. |
