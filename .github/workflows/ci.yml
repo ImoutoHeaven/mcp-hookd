@@ -246,7 +246,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Bionic state tests
+      - name: Build Bionic test suites
         run: |
           set -euo pipefail
           ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
@@ -255,10 +255,20 @@ jobs:
           export CC_x86_64_linux_android="$bin/x86_64-linux-android29-clang"
           export AR_x86_64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
-          executable=$(cargo test --locked --lib --no-run --target x86_64-linux-android --message-format=json |
-            jq -esr '[.[] | select(.reason == "compiler-artifact" and .target.name == "mcp_hookd" and .profile.test) | .executable | select(. != null)] |
-              if length == 1 then .[0] else error("expected one Hookd test executable") end')
-          install -m 700 "$executable" "$RUNNER_TEMP/hookd-state-tests"
+          artifacts="$RUNNER_TEMP/hookd-android-artifacts.json"
+          suites="$RUNNER_TEMP/hookd-android-tests"
+          mkdir -p "$suites"
+          cargo test --locked --no-run --target x86_64-linux-android --message-format=json > "$artifacts"
+          stage() {
+            executable=$(jq -esr --arg name "$1" '
+              [.[] | select(.reason == "compiler-artifact" and .target.name == $name and .profile.test) | .executable | select(. != null)] |
+              if length == 1 then .[0] else error("expected one test executable for " + $name) end
+            ' "$artifacts")
+            install -m 700 "$executable" "$suites/$2"
+          }
+          stage mcp_hookd unit-tests
+          stage mcp-hookd cli-tests
+          stage acceptance acceptance-tests
 
       - name: Enable KVM
         run: |
@@ -267,11 +277,11 @@ jobs:
           sudo udevadm trigger --settle --name-match=kvm
           test -r /dev/kvm && test -w /dev/kvm
 
-      - name: Run state and CA tests as Android shell UID 2000
+      - name: Run test suites as Android shell UID 2000
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35
           target: default
           arch: x86_64
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -accel on
-          script: bash scripts/ci/android-runtime.sh "$RUNNER_TEMP/hookd-state-tests"
+          script: bash scripts/ci/android-runtime.sh "$RUNNER_TEMP/hookd-android-tests"

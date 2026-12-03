@@ -1633,7 +1633,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlink_and_multiple_hard_links() {
+    fn rejects_symlink() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -1651,8 +1651,13 @@ mod tests {
         symlink(&real_file, &link_path).unwrap();
         let err = StateStore::open(link_path).unwrap_err();
         assert!(err.contains("symbolic link"), "unexpected error: {err}");
+    }
 
-        // Multiple hard links must be rejected on open and save.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_multiple_hard_links() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
         let hard_a = state_dir.join("hard_a.json");
         let hard_b = state_dir.join("hard_b.json");
         let (store, _) = StateStore::open(hard_a.clone()).unwrap();

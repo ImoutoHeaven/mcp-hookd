@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-binary=$1
+suites=$1
 remote=$(adb shell -T 'test "$(id -u)" = 2000 && umask 077 && mktemp -d /data/local/tmp/hookd-ci.XXXXXXXX')
 [[ $remote =~ ^/data/local/tmp/hookd-ci\.[[:alnum:]]{8}$ ]]
 trap 'adb shell -T "rm -rf -- $remote" >/dev/null 2>&1 || true' EXIT
-adb push "$binary" "$remote/state-tests"
+for suite in unit-tests cli-tests acceptance-tests; do
+  adb push "$suites/$suite" "$remote/$suite"
+done
 
 adb shell -T sh -s -- "$remote" <<'ANDROID'
 set -eu
@@ -18,14 +20,21 @@ test "$sdk" = 35
 test "$arch" = x86_64
 
 export TMPDIR="$1"
-chmod 700 "$TMPDIR" "$TMPDIR/state-tests"
-status=0
-output=$("$TMPDIR/state-tests" --exact \
-  outbound::tests::android_ca_loader_enforces_authoritative_env_overrides_and_fallback_order \
-  store::tests::roundtrip_and_deny_unknown_fields \
-  store::tests::cleans_stale_temp_files_and_enforces_unix_permissions \
-  store::tests::open_rejects_shared_state_parent_before_cleanup) || status=$?
-printf '%s\n' "$output"
-test "$status" = 0
-printf '%s\n' "$output" | grep -q 'test result: ok\. 4 passed; 0 failed; 0 ignored;'
+chmod 700 "$TMPDIR" "$TMPDIR/unit-tests" "$TMPDIR/cli-tests" "$TMPDIR/acceptance-tests"
+
+run_suite() {
+  status=0
+  printf 'Running %s\n' "$1"
+  output=$("$@" --test-threads=2) || status=$?
+  printf '%s\n' "$output"
+  test "$status" = 0
+  printf '%s\n' "$output" | grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;'
+}
+
+# The emulator shell cannot create hard links or assign a file to another UID.
+run_suite "$TMPDIR/unit-tests" \
+  --skip store::tests::rejects_multiple_hard_links \
+  --skip store::tests::save_rejects_a_target_owned_by_another_uid
+run_suite "$TMPDIR/cli-tests"
+run_suite "$TMPDIR/acceptance-tests"
 ANDROID
