@@ -264,10 +264,10 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          sudo udevadm trigger --settle --name-match=kvm
           test -r /dev/kvm && test -w /dev/kvm
 
-      - name: Run state tests on Android as shell UID 2000
+      - name: Run state and CA tests as Android shell UID 2000
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35

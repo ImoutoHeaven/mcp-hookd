@@ -21,10 +21,11 @@ export TMPDIR="$1"
 chmod 700 "$TMPDIR" "$TMPDIR/state-tests"
 status=0
 output=$("$TMPDIR/state-tests" --exact \
+  outbound::tests::android_ca_loader_enforces_authoritative_env_overrides_and_fallback_order \
   store::tests::roundtrip_and_deny_unknown_fields \
   store::tests::cleans_stale_temp_files_and_enforces_unix_permissions \
   store::tests::open_rejects_shared_state_parent_before_cleanup) || status=$?
 printf '%s\n' "$output"
 test "$status" = 0
-printf '%s\n' "$output" | grep -q 'test result: ok\. 3 passed; 0 failed; 0 ignored;'
+printf '%s\n' "$output" | grep -q 'test result: ok\. 4 passed; 0 failed; 0 ignored;'
 ANDROID
