@@ -1634,11 +1634,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_symlink() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = dir.path().join("state");
         fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let real_file = state_dir.join("real.json");
         fs::write(
             &real_file,

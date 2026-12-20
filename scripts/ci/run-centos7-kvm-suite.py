@@ -513,7 +513,7 @@ def run_suite():
                     raise
 
                 test_cmd = (
-                    f"cd {ws_q} && python3 scripts/ci/run-tests.py "
+                    f"umask 0022 && cd {ws_q} && python3 scripts/ci/run-tests.py "
                     f"--prebuilt {shlex.quote(MANIFEST.as_posix())} "
                     f"--timeout 1200 --note {shlex.quote(TEST_NOTE)}"
                 )
@@ -522,13 +522,13 @@ def run_suite():
                     raise SystemExit(f"FAIL: CentOS 7 KVM test suite exited {test_res.returncode}")
 
                 smoke_res = subprocess.run(
-                    ssh_cmd(port, key_path, build_smoke_cmd(ws_q)), timeout=300
+                    ssh_cmd(port, key_path, f"umask 0022 && {build_smoke_cmd(ws_q)}"), timeout=300
                 )
                 if smoke_res.returncode != 0:
                     raise SystemExit(f"FAIL: CentOS 7 KVM smoke exited {smoke_res.returncode}")
 
                 unpriv_cmd = (
-                    f"cd {ws_q} && "
+                    f"umask 0022 && cd {ws_q} && "
                     f'test_bin="$(python3 scripts/ci/run-tests.py --prebuilt {shlex.quote(MANIFEST.as_posix())} --find-test {shlex.quote(UNPRIV_TEST_NAME)})" && '
                     f"sudo bash scripts/ci/run-unix-unprivileged.sh "
                     f"--bin {shlex.quote(BINARY.as_posix())} "
