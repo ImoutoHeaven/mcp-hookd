@@ -340,12 +340,16 @@ try {
     }
     if ($userCreated) {
         Invoke-Cleanup { Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName" }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'SilentlyContinue'
         $checkUser = @(& net.exe user $userName 2>&1)
-        if ($LASTEXITCODE -eq 0) {
+        $userProbeRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        $ErrorActionPreference = $prevEap
+        if ($userProbeRc -eq 0) {
             $cleanupFailed = $true
             Write-Warning "FAIL: temporary user $userName still exists after cleanup"
         }
-        $global:LASTEXITCODE = 0
     }
 }
 if ($cleanupFailed) {

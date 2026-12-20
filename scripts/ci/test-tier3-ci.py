@@ -208,6 +208,8 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("exit 0", ps1)
         self.assertIn("^test result: FAILED\\.", ps1)
         self.assertIn("HOOKD_UNPRIV_SYMLINK_FILE", ps1.replace("${EnvPrefix}", "HOOKD"))
+        self.assertIn("$prevEap = $ErrorActionPreference", ps1)
+        self.assertIn("$ErrorActionPreference = $prevEap", ps1)
         self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 
     def test_unix_unprivileged_script_syntax(self):
