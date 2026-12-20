@@ -262,3 +262,10 @@ Memory across data planes is partitioned into three atomic `ByteBudget` pools (`
 | `AUTH_CHECK_TIMEOUT` / `DEFAULT_UPSTREAM_TIMEOUT_SECS` | `5s` / `300s` | Gateway `/authorization/check` timeout and default upstream MCP request timeout. |
 | `MAX_TRANSIENT_RETRIES` / Backoff | `6` (`1000ms * 2^min(n,5)` + `0..=25%` jitter) | Up to 6 retries after the initial attempt; exhaustion drops the item and advances its cursor unless suspension occurs first. `12` failures across `>= 180s` suspends the subscription. |
 | `DEFAULT_GROUP_COMMIT_DEBOUNCE` / `DRAIN_TIMEOUT_SECS` | `25ms` / `10s` | State persistence group-commit window and graceful shutdown delivery drain bound. |
+
+## 10. Legacy Platforms and Standard-Account Verification
+
+- Static `x86_64-unknown-linux-musl` binaries run on Linux 3.10+ (CentOS 7.9, glibc 2.17, SELinux Enforcing) with no conditional compilation flags. Outbound TLS loads system roots via `rustls-native-certs` and honors `SSL_CERT_FILE` on Unix.
+- The opt-in `legacy-windows` feature links `HOOKD_YY_THUNKS_OBJ` (`YY_Thunks_for_Win7.obj` v1.2.3) with `/SUBSYSTEM:CONSOLE,6.01` on MSVC and compiles `src/win7_ole32_thunk.rs` directly into every binary and test crate so `CoTaskMemAlloc` resolves from `ole32.dll` instead of Win8+ `combase.dll`. No runtime Win7 kernel fallback is required.
+- `scripts/ci/check-win7-imports.py` verifies PE32+ OS/subsystem versions (`<= 6.1`) and every static and delay-loaded import against `6.1.7600.txt` for the release binary, debug binary, and every prebuilt test executable.
+- `tests/unprivileged.rs` runs without `#[ignore]` under a real non-privileged user (`UID != 0` on Unix via `run-unix-unprivileged.sh`, `TokenIsElevated == 0` on Windows via `run-windows-unprivileged.ps1`). It verifies identity, `check`/`serve`/`emit` and subscribe/verify/emit lifecycle, `0755 -> 0700` / `0600` (or protected Windows DACL without High MIC) tightening, fail-closed rejection with zero `.tmp.*` residue on sticky/read-only/foreign/symlink/hardlink targets, and CA discovery.

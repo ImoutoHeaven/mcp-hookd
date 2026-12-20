@@ -24,6 +24,22 @@ cargo build --release --locked
 python3 scripts/ci/run-tests.py
 ```
 
+`run-tests.py` skips the `unprivileged` integration test target by default. Run it under an ephemeral standard user via `bash scripts/ci/run-unix-unprivileged.sh` (Unix) or `scripts/ci/run-windows-unprivileged.ps1` (Windows).
+
+### Tier 3 legacy platform builds
+
+Static `x86_64-unknown-linux-musl` binaries run on Linux 3.10+ (CentOS 7.9, glibc 2.17) without a separate Cargo feature. Ensure `ca-certificates` is installed (or point `SSL_CERT_FILE` at `/etc/pki/tls/certs/ca-bundle.crt`).
+
+For Windows 7 SP1 / 8 / 8.1 x64 MSVC builds, pass `YY_Thunks_for_Win7.obj` from YY-Thunks `v1.2.3` via `HOOKD_YY_THUNKS_OBJ` and enable the opt-in `legacy-windows` feature:
+
+```powershell
+$env:HOOKD_YY_THUNKS_OBJ = "C:\path\to\YY_Thunks_for_Win7.obj"
+cargo build --release --locked --features legacy-windows
+python scripts/ci/check-win7-imports.py target/release/mcp-hookd.exe C:\path\to\6.1.7600.txt
+```
+
+Keep Windows root CA certificates updated for outbound HTTPS webhook delivery. Windows CryptoAPI does not honor `SSL_CERT_FILE`. No Tier 3 release archives are published.
+
 ## CLI Quick Reference
 
 | Command | Purpose |
