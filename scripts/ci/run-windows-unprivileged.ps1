@@ -355,7 +355,8 @@ try {
         try {
             $start = New-Object System.Diagnostics.ProcessStartInfo
             $start.UseShellExecute = $false
-            $start.LoadUserProfile = $false
+            # CryptoAPI needs HKCU to open the temporary user's certificate store.
+            $start.LoadUserProfile = $true
             $start.CreateNoWindow = $true
             $start.UserName = $userName
             $start.Domain = $env:COMPUTERNAME

@@ -295,7 +295,7 @@ class Tier3Tests(unittest.TestCase):
             self.assertIn(required, ps1)
         self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 
-    def test_windows_profile_free_launch_and_win7_policy(self):
+    def test_windows_user_certificate_store_and_win7_policy(self):
         ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
         setup, policy, launch = ps1.split("    if ($useScheduledTask) {")
         self.assertIn("[Environment]::OSVersion.Version -lt [Version]'6.2'", setup)
@@ -303,9 +303,13 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("secedit /configure (grant)", policy.split("\n    }", 1)[0])
         self.assertIn("if ($policyModified) {", launch)
         self.assertIn("secedit /configure (restore)", launch.split("if ($policyModified) {")[1])
-        self.assertIn("schtasks /run", launch.split("\n    } else {", 1)[0])
+        scheduled, desktop = launch.split("\n    } else {", 1)
+        self.assertIn("schtasks /run", scheduled)
+        self.assertIn("$start.LoadUserProfile = $true", desktop)
+        self.assertNotIn("$start.LoadUserProfile = $false", desktop)
+        self.assertLess(desktop.index("$process.Dispose()"), desktop.index("Remove-TestProfile $sid"))
         self.assertIn("exit /b %rc%", policy)
-        for required in ("System.Diagnostics.ProcessStartInfo", ".LoadUserProfile = $false",
+        for required in ("System.Diagnostics.ProcessStartInfo",
                          ".UseShellExecute = $false", ".UserName = $userName",
                          ".WaitForExit(300000)", ".WaitForExit(10000)", "$launcherExit -ne $rc",
                          "$process.Dispose()", "$secret.Dispose()", "$start.EnvironmentVariables.Clear()"):
