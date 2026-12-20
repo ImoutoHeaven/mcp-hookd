@@ -2571,7 +2571,8 @@ async fn acceptance_7_streaming_passthrough_stateless_responses_and_multiframe_h
             url: Url::parse(&format!("http://{up_addr}/mcp")).unwrap(),
             bearer_token: Some(SecretString::new("upstream-secret-tok-1")),
             passthrough_prefixes: vec![],
-            request_timeout_secs: 10,
+            // Streaming 16 MiB can take over 10s on Win7 KVM before the size limit fires.
+            request_timeout_secs: 30,
             expose_events: vec![ExposeEventConfig {
                 name: "task.exited".into(),
                 disallow_arguments: vec!["scope".into()],
