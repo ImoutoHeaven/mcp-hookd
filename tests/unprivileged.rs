@@ -80,7 +80,7 @@ impl Drop for ServerChild {
 
 fn assert_entries(dir: &Path, expected: &[&str]) {
     let mut actual = fs::read_dir(dir)
-        .expect("list fixture directory")
+        .unwrap_or_else(|err| panic!("list fixture directory {}: {err}", dir.display()))
         .map(|entry| entry.expect("read fixture entry").file_name())
         .collect::<Vec<_>>();
     actual.sort();
@@ -297,14 +297,26 @@ fn assert_protected_acl(dir: &Path, file: &Path) {
                     throw "Unexpected owner or unprotected DACL on $path"
                 }
                 $rules = $acl.GetAccessRules($true, $true, $sidType)
-                foreach ($sid in $expected) {
-                    $allowed = @($rules | Where-Object {
-                        $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and
-                        -not $_.IsInherited -and ($path -ne $env:STATE_DIR -or [int]$_.InheritanceFlags -eq 3)
-                    })
-                    if ($allowed.Count -ne 1) { throw "Unexpected access for $sid on $path" }
+                foreach ($rule in $rules) {
+                    $inherit = [int]$rule.InheritanceFlags
+                    $propagation = [int]$rule.PropagationFlags
+                    if (($expected -notcontains $rule.IdentityReference.Value) -or $rule.IsInherited -or
+                        ($rule.AccessControlType -ne 'Allow') -or
+                        (@(0x1f01ff, 0x10000000) -notcontains [int]$rule.FileSystemRights) -or
+                        (@(0, 3) -notcontains $inherit) -or (@(0, 2) -notcontains $propagation) -or
+                        ($inherit -eq 0 -and $propagation -ne 0)) {
+                        throw "Unexpected access rule on $path $($acl.Sddl)"
+                    }
                 }
-                if ($rules.Count -ne $expected.Count) { throw "Unexpected ACL on $path" }
+                # NTFS can split GenericAll into direct FullControl and an inherit-only rule.
+                foreach ($sid in $expected) {
+                    $grants = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid })
+                    $direct = @($grants | Where-Object { [int]$_.PropagationFlags -eq 0 })
+                    $children = @($grants | Where-Object { [int]$_.InheritanceFlags -eq 3 })
+                    if (($direct.Count -ne 1) -or ($children.Count -ne [int]($path -eq $env:STATE_DIR))) {
+                        throw "Unexpected access for $sid on $path $($acl.Sddl)"
+                    }
+                }
             }
             Write-Output 'verified state ACLs'
         "#])
@@ -601,6 +613,14 @@ fn permission_denied_and_no_residue() {
     assert!(
         StateStore::open(sticky_dir.join("state.json")).is_err(),
         "sticky/denied dir must be rejected"
+    );
+
+    #[cfg(windows)]
+    assert_eq!(
+        fs::File::create(sticky_dir.join("state.json"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied,
     );
 
     let empty = serde_json::to_vec(&PersistedState::empty()).unwrap();

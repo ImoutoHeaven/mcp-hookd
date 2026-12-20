@@ -132,30 +132,63 @@ function Get-LocalRecords([string]$class, [string]$filter) {
 }
 
 function Remove-TestProfile([string]$sid) {
-    $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
-    $path = ''
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    if ((-not $userCreated) -or ($sid -eq '') -or (($userSid -ne '') -and ($sid -ne $userSid))) {
+        throw "FAIL: unexpected profile SID for $userName"
+    }
+    $list = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $root = (Get-ItemProperty -LiteralPath $list -Name ProfilesDirectory).ProfilesDirectory
+    if (-not $root) { throw 'FAIL: missing ProfilesDirectory' }
+    $path = [System.IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($root), $userName)
+    $observed = $false
+    $previous = ''
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
         $rows = @(Get-LocalRecords 'Win32_UserProfile' "SID='$sid'")
-        if ($rows.Count -eq 0) {
-            if ((-not (Test-Path -LiteralPath $key)) -and (($path -eq '') -or (-not (Test-Path -LiteralPath $path)))) {
-                return
-            }
-        } elseif (($rows.Count -eq 1) -and ($rows[0].SID -eq $sid) -and (-not $rows[0].Special)) {
+        $loaded = $null
+        $refs = $null
+        if ($rows.Count -gt 1) { throw "FAIL: multiple profiles for $sid" }
+        if ($rows.Count -eq 1) {
             $item = $rows[0]
-            $path = $item.LocalPath
-            if (-not $item.Loaded) {
+            if (($item.SID -ne $sid) -or ($item.Special -ne $false) -or ($item.LocalPath -ne $path)) {
+                throw "FAIL: unexpected profile for $sid at $($item.LocalPath)"
+            }
+            $observed = $true
+            $loaded = $item.Loaded
+            $refs = $item.RefCount
+        }
+        $key = Test-Path -LiteralPath "$list\$sid"
+        $hive = Test-Path -LiteralPath "Registry::HKEY_USERS\$sid"
+        $classes = Test-Path -LiteralPath "Registry::HKEY_USERS\${sid}_Classes"
+        $directory = Test-Path -LiteralPath $path
+        $state = "rows=$($rows.Count) loaded=$loaded refs=$refs key=$key hive=$hive classes=$classes directory=$directory"
+        if ($state -ne $previous) {
+            Write-Output "Profile $sid at $path after $($timer.Elapsed.TotalSeconds)s $state"
+            $previous = $state
+        }
+        $unregistered = ($rows.Count -eq 0) -and (-not $key) -and (-not $hive) -and (-not $classes)
+        if ($unregistered -and (-not $directory)) { return }
+        if ($timer.Elapsed.TotalSeconds -ge 90) { throw "FAIL: temporary profile for $sid still exists ($state)" }
+
+        # Give the profile service time to unload both hives after the task exits.
+        if ($directory -and ([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "FAIL: unexpected profile reparse point at $path"
+        }
+        try {
+            if (($rows.Count -eq 1) -and ($loaded -eq $false) -and (-not $hive) -and (-not $classes)) {
                 if ($PSVersionTable.PSVersion.Major -lt 3) {
                     $item.Delete()
                 } else {
                     Remove-CimInstance -InputObject $item -ErrorAction Stop
                 }
+            } elseif ($unregistered -and $observed -and $directory) {
+                # Directory.Delete removes child junctions without traversing them.
+                [System.IO.Directory]::Delete($path, $true)
             }
-        } else {
-            throw "FAIL: unexpected profile for $sid"
+        } catch {
+            Write-Output "Retrying profile cleanup for $sid after $($_.Exception.Message)"
         }
         Start-Sleep -Seconds 1
     }
-    throw "FAIL: temporary profile for $sid still exists"
 }
 
 $cleanupFailed = $false
@@ -252,7 +285,8 @@ try {
     Invoke-Checked 'icacls.exe' @($foreignFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') 'icacls foreign state.json'
     Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro'
     Invoke-Checked 'icacls.exe' @($roSentinel, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls ro sentinel.txt'
-    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky (deny write)'
+    # Deny the write bits without denying SYNCHRONIZE shared with directory reads.
+    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)(WD,AD,WEA,WA)") 'icacls sticky (deny write)'
     Invoke-Checked 'icacls.exe' @($symlinkDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)F") 'icacls symlink'
     Invoke-Checked 'icacls.exe' @($symlinkReal, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):F") 'icacls symlink real.json'
     foreach ($target in @($symlinkDir, $symlinkReal)) {

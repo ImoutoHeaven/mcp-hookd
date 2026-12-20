@@ -290,7 +290,8 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("HOOKD_UNPRIV_SYMLINK_FILE", ps1.replace("${EnvPrefix}", "HOOKD"))
         for required in ("_UNPRIV_SID", "Win32_UserProfile", "Remove-CimInstance", "Win32_UserAccount",
                          "Assert-Fixture $foreignDir", "Assert-Fixture $stickyDir", "panicked at",
-                         "win7_ole32_thunk::", "/setowner"):
+                         "win7_ole32_thunk::", "/setowner", "(OI)(CI)(WD,AD,WEA,WA)",
+                         "ProfilesDirectory", "$unregistered -and $observed -and $directory"):
             self.assertIn(required, ps1)
         self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 

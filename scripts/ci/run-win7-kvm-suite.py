@@ -248,9 +248,9 @@ try {{
 
     Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin ' + {_ps_quote(rel_bin_win)} + ' -TestBin ' + $unprivExe + ' -EnvPrefix ' + {_ps_quote(ENV_PREFIX)} + ' -MinPassed {UNPRIV_MIN_PASSED} -Log ' + $unprivLog)
     $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin "' + $ws + '\\' + {_ps_quote(rel_bin_win)} + '" -TestBin "' + $unprivExe + '" -EnvPrefix "' + {_ps_quote(ENV_PREFIX)} + '" -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $logsDir + '\\ci-unpriv-runner.log" 2>&1"'
-    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 360
+    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 480
     if ($unprivRc -eq 124) {{
-        Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
+        Write-LogLine 'TIMEOUT after 480s (win7-unprivileged)'
     }}
     $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
     $unprivLines = @()
