@@ -209,7 +209,7 @@ try {
     Invoke-Checked 'icacls.exe' @($foreignFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') 'icacls foreign state.json'
     Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro'
     Invoke-Checked 'icacls.exe' @($roSentinel, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls ro sentinel.txt'
-    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky (deny write)'
+    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky (deny write)'
 
     $runPath = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem'
     foreach ($gp in @('C:\Program Files\Git\bin', 'C:\Program Files\Git\usr\bin', 'C:\Program Files\Git\cmd')) {

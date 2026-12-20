@@ -271,10 +271,11 @@ def main():
                 failures.append(f"{os.path.basename(path)} timed out after {options.timeout}s")
             elif status != 0:
                 failures.append(f"{os.path.basename(path)} exit {status}")
-            with open(log_path, errors="replace") as log:
-                for line in log:
-                    if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
-                        passed_kinds.update(every[path])
+            else:
+                with open(log_path, errors="replace") as log:
+                    for line in log:
+                        if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
+                            passed_kinds.update(every[path])
 
         if run_doctests:
             doc_log = os.path.join(options.log_dir, "ci-doctest.log")
