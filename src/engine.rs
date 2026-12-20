@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -716,6 +716,7 @@ pub struct HookdEngine {
     shutdown_tx: watch::Sender<bool>,
     tasks: TaskTracker,
     force_stop: CancellationToken,
+    final_snapshot: Once,
     shutdown_result: tokio::sync::OnceCell<Result<(), String>>,
 }
 
@@ -886,6 +887,7 @@ impl HookdEngine {
             shutdown_tx,
             tasks: TaskTracker::new(),
             force_stop: CancellationToken::new(),
+            final_snapshot: Once::new(),
             shutdown_result: tokio::sync::OnceCell::new(),
         });
 
@@ -1779,7 +1781,8 @@ impl HookdEngine {
                     self.force_stop.cancel();
                     self.tasks.wait().await;
                 }
-                {
+                // Cancellation can restart this initializer after the writer has exited.
+                self.final_snapshot.call_once(|| {
                     let runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
                     for sub in runtime.subscriptions.values() {
                         sub.cancel_all();
@@ -1790,7 +1793,7 @@ impl HookdEngine {
                             .clear();
                     }
                     self.store.mark_dirty(runtime.snapshot());
-                }
+                });
                 self.store.shutdown().await
             })
             .await
@@ -4214,6 +4217,60 @@ mod tests {
         .await
         .unwrap();
         engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_reuses_the_final_write_result() {
+        for fail_write in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("state/subs.json");
+            let quotas = test_quotas();
+            let engine = HookdEngine::new(
+                base_config(path.clone(), Profile::Sep3415, None, None, None),
+                quotas.clone(),
+                MemoryPools::from_quotas(&quotas),
+                None,
+            )
+            .await
+            .unwrap();
+            engine.runtime.lock().unwrap().verified_endpoints.insert(
+                (
+                    "static:0".into(),
+                    "https://hooks.example.com".into(),
+                    "hash".into(),
+                ),
+                unix_now(),
+            );
+            if fail_write {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+
+            // Hold the join lock until the writer has published its result and exited.
+            let writer = engine.store.hold_writer_join().await;
+            let stopping = Arc::clone(&engine);
+            let first = tokio::spawn(async move { stopping.shutdown().await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !writer.as_ref().unwrap().is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            drop(writer);
+
+            let result = engine.shutdown().await;
+            assert_eq!(result, engine.shutdown().await);
+            if fail_write {
+                let error = result.unwrap_err();
+                assert!(error.contains("must be a regular file"), "{error}");
+            } else {
+                result.unwrap();
+                assert_eq!(StateStore::open(path).unwrap().1, engine.snapshot_state());
+            }
+        }
     }
 
     #[tokio::test]

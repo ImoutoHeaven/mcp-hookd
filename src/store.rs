@@ -294,6 +294,13 @@ impl StoreHandle {
         Arc::clone(&self.store.save_lock)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_writer_join(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
+        self.writer.lock().await
+    }
+
     /// Queue a state snapshot for group-commit persistence.
     pub fn mark_dirty(&self, state: PersistedState) {
         {
