@@ -139,6 +139,12 @@ def wait_ssh_ready(proc, port, key_path, timeout=120):
 
 def validate_guest_env(probe):
     errors = []
+    release = probe.get("release", "").strip()
+    if not release.startswith("CentOS Linux release 7.9."):
+        errors.append(f"expected CentOS Linux 7.9, got {release!r}")
+    glibc = probe.get("glibc", "").strip()
+    if glibc != "glibc 2.17":
+        errors.append(f"expected glibc 2.17, got {glibc!r}")
     kernel = probe.get("kernel", "").strip()
     if not kernel.startswith("3.10.0-"):
         errors.append(f"expected kernel 3.10.0-*, got {kernel!r}")
@@ -160,6 +166,10 @@ def assert_guest_env(port, key_path):
     script = "\n".join([
         "set -u",
         'export PATH="$PATH:/usr/sbin:/sbin"',
+        "printf '===RELEASE===\\n'",
+        "cat /etc/centos-release",
+        "printf '===GLIBC===\\n'",
+        "getconf GNU_LIBC_VERSION",
         "printf '===KERNEL===\\n'",
         "uname -r",
         "printf '===SELINUX===\\n'",
@@ -180,6 +190,7 @@ def assert_guest_env(port, key_path):
         timeout=30,
         check=True,
     )
+    print(res.stdout, flush=True)
     sections = {}
     current = None
     for line in res.stdout.splitlines():
@@ -353,7 +364,7 @@ def build_provision_script():
     ])
 
 
-def build_smoke_cmd(ws_q):
+def build_smoke_cmd(ws_q, lib_test):
     bin_q = shlex.quote(BINARY.as_posix())
     return (
         f"cd {ws_q} && "
@@ -372,8 +383,24 @@ def build_smoke_cmd(ws_q):
         "}\n"
         "EOF_CFG\n"
         f"{bin_q} check -c \"$smoke_dir/hookd.json\" && "
-        "test -f /etc/pki/tls/certs/ca-bundle.crt && "
-        f"SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt {bin_q} --version"
+        f"{bin_q} --version && "
+        "test -s /etc/pki/tls/certs/ca-bundle.crt && "
+        f"python3 - {shlex.quote(lib_test)} <<'PY_TLS'\n"
+        "import os, runpy, subprocess, sys\n"
+        "runner = runpy.run_path('scripts/ci/run-tests.py')\n"
+        "env = os.environ.copy()\n"
+        "env.pop('SSL_CERT_DIR', None)\n"
+        "env.pop('SSL_CERT_FILE', None)\n"
+        "for bundle in (None, '/etc/pki/tls/certs/ca-bundle.crt'):\n"
+        "    if bundle:\n"
+        "        env['SSL_CERT_FILE'] = bundle\n"
+        "    print('TLS roots:', bundle or 'system defaults', flush=True)\n"
+        "    test = subprocess.run([sys.argv[1], '--exact', 'outbound::tests::initialize_native_tls_client'],\n"
+        "                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)\n"
+        "    print(test.stdout, flush=True)\n"
+        "    if test.returncode or not runner['valid_test_log'](test.stdout):\n"
+        "        raise SystemExit('FAIL: TLS client initialization')\n"
+        "PY_TLS\n"
     )
 
 
@@ -521,8 +548,11 @@ def run_suite():
                 if test_res.returncode != 0:
                     raise SystemExit(f"FAIL: CentOS 7 KVM test suite exited {test_res.returncode}")
 
+                with MANIFEST.open(encoding="utf-8") as handle:
+                    executables = _load_artifact_executables()(handle)
+                lib_test, = [path for path, kinds in executables.items() if kinds == ["lib"]]
                 smoke_res = subprocess.run(
-                    ssh_cmd(port, key_path, f"umask 0022 && {build_smoke_cmd(ws_q)}"), timeout=300
+                    ssh_cmd(port, key_path, f"umask 0022 && {build_smoke_cmd(ws_q, lib_test)}"), timeout=300
                 )
                 if smoke_res.returncode != 0:
                     raise SystemExit(f"FAIL: CentOS 7 KVM smoke exited {smoke_res.returncode}")

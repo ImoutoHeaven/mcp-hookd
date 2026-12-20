@@ -38,7 +38,7 @@ cargo build --release --locked --features legacy-windows
 python scripts/ci/check-win7-imports.py target/release/mcp-hookd.exe C:\path\to\6.1.7600.txt
 ```
 
-Keep Windows root CA certificates updated for outbound HTTPS webhook delivery. Windows CryptoAPI does not honor `SSL_CERT_FILE`. No Tier 3 release archives are published.
+Keep Windows root CA certificates updated for outbound HTTPS webhook delivery. When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, `rustls-native-certs` uses those certificate paths in place of the Windows system store. No Tier 3 release archives are published.
 
 ## CLI Quick Reference
 

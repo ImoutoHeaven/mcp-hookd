@@ -954,6 +954,12 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio_rustls::TlsAcceptor;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn initialize_native_tls_client() {
+        SafeHttpsConnector::new(false).expect("initialize outbound TLS from native roots");
+    }
+
     fn test_secret(byte: u8) -> SecretString {
         SecretString::new(format!("whsec_{}", BASE64_STD.encode([byte; 32])))
     }

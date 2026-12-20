@@ -23,17 +23,17 @@ use mcp_hookd::config::{Config, IngestConfig, IngestEventConfig};
 use mcp_hookd::outbound::{DnsResolver, OutboundClient, SafeHttpsConnector};
 use mcp_hookd::schema::build_filter_input_schema;
 use mcp_hookd::server::start_server;
-use mcp_hookd::store::StateStore;
+use mcp_hookd::store::{PersistedState, StateStore};
 use mcp_hookd::types::{PROTOCOL_VERSION_MODERN, Profile, QuotaConfig, SecretString};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -55,19 +55,36 @@ fn free_loopback_addr() -> SocketAddr {
     listener.local_addr().expect("local_addr")
 }
 
-fn has_tmp_residue(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|s| s.contains(".tmp."))
-        })
-        .collect()
+struct ServerChild(Child);
+
+impl ServerChild {
+    fn start(bin: &Path, config: &Path) -> Self {
+        Self(
+            Command::new(bin)
+                .args(["serve", "-c"])
+                .arg(config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn mcp-hookd serve"),
+        )
+    }
+}
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn assert_entries(dir: &Path, expected: &[&str]) {
+    let mut actual = fs::read_dir(dir)
+        .expect("list fixture directory")
+        .map(|entry| entry.expect("read fixture entry").file_name())
+        .collect::<Vec<_>>();
+    actual.sort();
+    assert_eq!(actual, expected, "unexpected files in {}", dir.display());
 }
 
 fn test_whsec(byte: u8) -> String {
@@ -187,12 +204,16 @@ async fn send_http(
 
 #[test]
 fn identity_is_unprivileged() {
-    let expect_user = require_env("HOOKD_UNPRIV_EXPECT_USER");
+    let expect_user = require_env("HOOKD_UNPRIV_USER");
+    assert_eq!(expect_user, require_env("HOOKD_UNPRIV_EXPECT_USER"));
     #[cfg(unix)]
     {
         let euid = unsafe { libc::geteuid() };
         let uid = unsafe { libc::getuid() };
         let egid = unsafe { libc::getegid() };
+        let expected_uid: libc::uid_t = require_env("HOOKD_UNPRIV_UID").parse().unwrap();
+        assert_eq!(uid, expected_uid);
+        assert_eq!(euid, expected_uid);
         assert_ne!(euid, 0, "must not run with euid 0");
         assert_ne!(uid, 0, "must not run with uid 0");
         assert_ne!(egid, 0, "must not run with egid 0");
@@ -203,33 +224,97 @@ fn identity_is_unprivileged() {
     }
     #[cfg(windows)]
     {
-        let out = Command::new("whoami")
-            .arg("/all")
-            .output()
-            .expect("run whoami /all");
-        assert!(out.status.success(), "whoami /all failed");
-        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-        let user_out = Command::new("whoami").output().expect("run whoami");
-        let who = String::from_utf8_lossy(&user_out.stdout)
-            .trim()
-            .to_lowercase();
-        let short = who.rsplit('\\').next().unwrap_or(&who);
-        assert_eq!(short, expect_user.to_lowercase(), "unexpected Windows user");
-        assert!(!text.contains("s-1-5-18"), "must not run as LOCAL SYSTEM");
-        assert!(
-            !text.contains("s-1-16-12288"),
-            "must not run with High mandatory integrity level"
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token = std::ptr::null_mut();
+        // SAFETY: OpenProcessToken writes one owned handle on success.
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+            0
         );
-        // S-1-5-32-544 is BUILTIN\Administrators; enabled only when elevated.
-        for line in text.lines() {
-            if line.contains("s-1-5-32-544") {
-                assert!(
-                    !line.contains("enabled group") || line.contains("deny only"),
-                    "must not hold active Administrators group membership: {line}"
-                );
-            }
-        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0;
+        // SAFETY: token stays open, and the output buffer matches TokenElevation.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(elevation.TokenIsElevated, 0);
+        let whoami = |flag| {
+            let out = Command::new("whoami.exe")
+                .args([flag, "/fo", "csv", "/nh"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "whoami {flag} failed");
+            String::from_utf8_lossy(&out.stdout).to_lowercase()
+        };
+        let user = whoami("/user");
+        let sid = require_env("HOOKD_UNPRIV_SID");
+        assert_ne!(sid, "S-1-5-18");
+        assert!(
+            user.trim()
+                .ends_with(&format!("\\{expect_user}\",\"{sid}\"").to_lowercase()),
+            "{user}"
+        );
+        let groups = whoami("/groups");
+        assert!(groups.contains("\"s-1-"), "missing group SIDs");
+        assert!(
+            !groups.contains("\"s-1-5-32-544\""),
+            "Administrators group present, including deny-only"
+        );
+        assert!(
+            !groups.contains("\"s-1-16-12288\""),
+            "High mandatory integrity level"
+        );
     }
+}
+
+#[cfg(windows)]
+fn assert_protected_acl(dir: &Path, file: &Path) {
+    let ps = require_path_env("SystemRoot").join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let result = Command::new(ps)
+        .env("STATE_DIR", dir)
+        .env("STATE_FILE", file)
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $sidType = [System.Security.Principal.SecurityIdentifier]
+            $userSid = $env:HOOKD_UNPRIV_SID
+            $expected = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+            foreach ($path in @($env:STATE_DIR, $env:STATE_FILE)) {
+                $acl = Get-Acl -Path $path
+                if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $userSid) {
+                    throw "Unexpected owner or unprotected DACL on $path"
+                }
+                $rules = $acl.GetAccessRules($true, $true, $sidType)
+                foreach ($sid in $expected) {
+                    $allowed = @($rules | Where-Object {
+                        $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and
+                        -not $_.IsInherited -and ($path -ne $env:STATE_DIR -or [int]$_.InheritanceFlags -eq 3)
+                    })
+                    if ($allowed.Count -ne 1) { throw "Unexpected access for $sid on $path" }
+                }
+                if ($rules.Count -ne $expected.Count) { throw "Unexpected ACL on $path" }
+            }
+            Write-Output 'verified state ACLs'
+        "#])
+        .output().expect("inspect existing ACLs");
+    assert!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).trim() == "verified state ACLs",
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[tokio::test]
@@ -290,13 +375,7 @@ async fn ordinary_lifecycle() {
     );
 
     // 2. CLI serve + /healthz + emit
-    let mut serve_child = Command::new(&bin)
-        .args(["serve", "-c"])
-        .arg(&cfg_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp-hookd serve");
+    let serve_child = ServerChild::start(&bin, &cfg_path);
 
     let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
     let base_url = format!("http://{listen_addr}");
@@ -348,8 +427,7 @@ async fn ordinary_lifecycle() {
         String::from_utf8_lossy(&emit_out.stderr)
     );
 
-    let _ = serve_child.kill();
-    let _ = serve_child.wait();
+    drop(serve_child);
 
     // Verify parent dir was auto-tightened 0755 -> 0700 and state file -> 0600 on Unix.
     #[cfg(unix)]
@@ -364,10 +442,7 @@ async fn ordinary_lifecycle() {
         assert_eq!(file_mode, 0o600, "state file should be 0600");
     }
     #[cfg(windows)]
-    {
-        // Re-opening via StateStore verifies owner + protected D:P(...) DACL without High MIC.
-        let _ = StateStore::open(state_path.clone()).expect("verify Windows state ACL");
-    }
+    assert_protected_acl(&state_dir, &state_path);
 
     // 3. In-process subscribe / verify / emit end-to-end against loopback TLS mock callback.
     let mock_cb = MockTlsCallbackServer::start().await;
@@ -528,51 +603,47 @@ fn permission_denied_and_no_residue() {
         "sticky/denied dir must be rejected"
     );
 
-    // Reject symlink target inside work_dir (or admin-staged fixture on Windows without SeCreateSymbolicLinkPrivilege).
-    let sym_dir = work_dir.join("sym-test");
-    fs::create_dir_all(&sym_dir).expect("create sym-test dir");
-    let sym_real = sym_dir.join("real.json");
-    let sym_link = sym_dir.join("link.json");
-    fs::write(&sym_real, b"{}").expect("write real target");
+    let empty = serde_json::to_vec(&PersistedState::empty()).unwrap();
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&sym_real, &sym_link).expect("create symlink");
-        assert!(
-            StateStore::open(sym_link.clone()).is_err(),
-            "symlink target must be rejected"
-        );
-    }
+    let sym_link = {
+        let dir = work_dir.join("sym-test");
+        fs::create_dir(&dir).unwrap();
+        let real = dir.join("real.json");
+        fs::write(&real, &empty).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(real, &link).unwrap();
+        link
+    };
     #[cfg(windows)]
-    {
-        match std::os::windows::fs::symlink_file(&sym_real, &sym_link) {
-            Ok(()) => {
-                assert!(
-                    StateStore::open(sym_link.clone()).is_err(),
-                    "symlink target must be rejected"
-                );
-            }
-            Err(err) if err.raw_os_error() == Some(1314) => {
-                let staged_link = require_path_env("HOOKD_UNPRIV_SYMLINK_FILE");
-                assert!(
-                    StateStore::open(staged_link).is_err(),
-                    "pre-staged symlink target must be rejected"
-                );
-            }
-            Err(err) => panic!("create symlink: {err}"),
-        }
-    }
+    let sym_link = require_path_env("HOOKD_UNPRIV_SYMLINK_FILE");
+    let sym_dir = sym_link.parent().unwrap();
+    let sym_real = sym_dir.join("real.json");
+    assert!(fs::symlink_metadata(&sym_link).unwrap().is_symlink());
+    assert_eq!(fs::read(&sym_link).unwrap(), empty);
+    assert_eq!(
+        StateStore::open(sym_real.clone()).unwrap().1,
+        PersistedState::empty()
+    );
+    let err = StateStore::open(sym_link.clone()).unwrap_err();
+    assert!(
+        err.ends_with("must not be a symbolic link")
+            || err.ends_with("must not be a reparse point"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&sym_real).unwrap(), empty);
+    assert!(fs::symlink_metadata(&sym_link).unwrap().is_symlink());
 
     // Reject multi-hardlink target inside work_dir.
     let hl_dir = work_dir.join("hl-test");
     fs::create_dir_all(&hl_dir).expect("create hl-test dir");
     let hl_a = hl_dir.join("a.json");
     let hl_b = hl_dir.join("b.json");
-    fs::write(&hl_a, b"{}").expect("write hardlink source");
+    fs::write(&hl_a, &empty).expect("write hardlink source");
     fs::hard_link(&hl_a, &hl_b).expect("create hard link");
-    assert!(
-        StateStore::open(hl_a.clone()).is_err(),
-        "multi-hardlink target must be rejected"
-    );
+    let err = StateStore::open(hl_a.clone()).unwrap_err();
+    assert!(err.ends_with("must not have multiple hard links"), "{err}");
+    assert_eq!(fs::read(&hl_a).unwrap(), empty);
+    assert_eq!(fs::read(&hl_b).unwrap(), empty);
 
     // Verify CLI serve fails closed on foreign_file.
     let bad_cfg = work_dir.join("bad-hookd.json");
@@ -591,14 +662,32 @@ fn permission_denied_and_no_residue() {
         }
     });
     fs::write(&bad_cfg, serde_json::to_vec(&bad_json).unwrap()).expect("write bad cfg");
-    let status = Command::new(&bin)
-        .args(["serve", "-c"])
-        .arg(&bad_cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run mcp-hookd serve with bad state_path");
-    assert!(!status.success(), "serve must reject foreign state_path");
+    let mut child = ServerChild::start(&bin, &bad_cfg);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve did not reject foreign state_path"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut error = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("serve failed to start:")
+            && error.contains(&foreign_file.parent().unwrap().display().to_string()),
+        "{error}"
+    );
 
     // Sentinel unchanged and zero .tmp.* residue.
     assert_eq!(
@@ -606,52 +695,46 @@ fn permission_denied_and_no_residue() {
         ro_before,
         "ro sentinel must remain unchanged"
     );
-    for dir in [&sym_dir, &hl_dir, &ro_dir] {
-        let residue = has_tmp_residue(dir);
-        assert!(
-            residue.is_empty(),
-            "unexpected .tmp.* residue in {}: {residue:?}",
-            dir.display()
-        );
-    }
+    assert_entries(sym_dir, &["link.json", "real.json"]);
+    assert_entries(&hl_dir, &["a.json", "b.json"]);
+    assert_entries(&ro_dir, &["sentinel.txt"]);
+    assert_entries(&sticky_dir, &[]);
+    assert_entries(foreign_file.parent().unwrap(), &["state.json"]);
 }
 
 #[test]
 fn tls_ca_discovery_works_unprivileged() {
-    let work_dir = require_path_env("HOOKD_UNPRIV_WORK_DIR");
     #[cfg(unix)]
     {
+        if let Ok(expected) = std::env::var("HOOKD_TEST_ROOT_DER") {
+            let certs = rustls_native_certs::load_native_certs().certs;
+            assert_eq!(certs.len(), 1);
+            assert_eq!(BASE64_STD.encode(&certs[0]), expected);
+            SafeHttpsConnector::new(false).expect("initialize connector with test CA");
+            return;
+        }
         let ck = rcgen::generate_simple_self_signed(vec!["ca.test".to_owned()]).unwrap();
-        let pem_path = work_dir.join("unpriv-test-ca.pem");
-        fs::write(&pem_path, ck.cert.pem()).expect("write test CA PEM");
-
-        let prev = std::env::var_os("SSL_CERT_FILE");
-        // SAFETY: unprivileged tests execute single-threaded (--test-threads=1).
-        unsafe {
-            std::env::set_var("SSL_CERT_FILE", &pem_path);
-        }
-        let res = SafeHttpsConnector::new(false);
-        unsafe {
-            match prev {
-                Some(val) => std::env::set_var("SSL_CERT_FILE", val),
-                None => std::env::remove_var("SSL_CERT_FILE"),
-            }
-        }
+        let pem = require_path_env("HOOKD_UNPRIV_WORK_DIR").join("unpriv-test-ca.pem");
+        fs::write(&pem, ck.cert.pem()).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tls_ca_discovery_works_unprivileged"])
+            .env("SSL_CERT_FILE", pem)
+            .env_remove("SSL_CERT_DIR")
+            .env("HOOKD_TEST_ROOT_DER", BASE64_STD.encode(ck.cert.der()))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
         assert!(
-            res.is_ok(),
-            "SSL_CERT_FILE override should load cleanly as unprivileged user: {:?}",
-            res.err()
+            result.status.success()
+                && log.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{log}\n{}",
+            String::from_utf8_lossy(&result.stderr)
         );
     }
     #[cfg(windows)]
     {
-        let _ = work_dir;
-        // Windows CryptoAPI does not honor SSL_CERT_FILE; verify system root store loads without elevation.
-        let res = SafeHttpsConnector::new(false);
-        assert!(
-            res.is_ok(),
-            "Windows system root store should load cleanly without elevation: {:?}",
-            res.err()
-        );
+        assert!(std::env::var_os("SSL_CERT_FILE").is_none());
+        assert!(std::env::var_os("SSL_CERT_DIR").is_none());
+        SafeHttpsConnector::new(false).expect("initialize connector with Windows system roots");
     }
 }

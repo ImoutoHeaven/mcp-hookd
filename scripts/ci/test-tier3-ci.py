@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 CI = Path(__file__).resolve().parent
 
@@ -24,49 +25,93 @@ def _load_module(name, filename):
 
 
 class Tier3Tests(unittest.TestCase):
-    def test_prebuilt_runs_unit_and_integration_and_excludes_unprivileged(self):
+    def test_test_targets_match_crates(self):
+        runner = _load_module("run_tests", "run-tests.py")
+        self.assertEqual(runner.TEST_TARGETS, {p.stem for p in (CI.parents[1] / "tests").glob("*.rs")})
+        self.assertEqual(runner.target_stem(r"D:\suite\test-name-aaaa.exe"), "test-name")
+        self.assertEqual(runner.target_stem("test-name"), "test-name")
+
+    def test_prebuilt_runs_every_target_except_unprivileged(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp, "mcp-hookd")
-            root.mkdir(parents=True)
+            root = Path(tmp)
             artifacts = []
-            for kind, stem in (
-                ("bin", "mcp_hookd"),
-                ("test", "acceptance"),
-                ("test", "unprivileged"),
+            for kind, name in (
+                ("bin", "mcp_hookd-111"),
+                ("lib", "mcp_hookd-222"),
+                ("test", "acceptance-abc"),
+                ("test", "unprivileged-def"),
             ):
-                exe = root / f"{stem}-abc"
-                if stem == "unprivileged":
-                    exe.write_text("#!/bin/sh\necho 'should be excluded'\nexit 1\n")
-                else:
-                    exe.write_text(
-                        "#!/bin/sh\n[ \"$#\" = 0 ] || exit 1\n"
-                        "echo 'test result: ok. 1 passed; 0 failed;'\n"
-                    )
+                exe = root / name
+                exe.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed; 0 ignored;'\n")
                 exe.chmod(0o755)
-                artifacts.append(
-                    json.dumps(
-                        {
-                            "reason": "compiler-artifact",
-                            "target": {"kind": [kind]},
-                            "profile": {"test": True},
-                            "executable": str(exe),
-                        }
-                    )
-                )
+                artifacts.append(json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"kind": [kind]},
+                    "profile": {"test": True},
+                    "executable": str(exe),
+                }))
             artifacts.append(json.dumps({"reason": "build-finished", "success": True}))
             manifest = root / "artifacts.jsonl"
-            manifest.write_text("\n".join(artifacts))
-            command = [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest)]
-            res = subprocess.run(command, cwd=root, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertNotIn("should be excluded", res.stdout)
 
-            # Fail when a test target passes 0 tests.
-            acc = root / "acceptance-abc"
-            acc.write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed;'\n")
-            res_zero = subprocess.run(command, cwd=root, capture_output=True, text=True)
-            self.assertNotEqual(res_zero.returncode, 0)
-            self.assertIn("nonzero binary unit and integration tests", res_zero.stdout)
+            def run(records, *extra):
+                manifest.write_text("\n".join(records))
+                return subprocess.run(
+                    [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest), *extra],
+                    cwd=root, capture_output=True, text=True,
+                )
+
+            res = run(artifacts)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.count("test result: ok."), 3)
+            self.assertNotIn("unprivileged-def", res.stdout)
+            subset = run(artifacts, "--exclude-test", "acceptance")
+            self.assertEqual(subset.returncode, 0)
+            self.assertEqual(subset.stdout.count("test result: ok."), 2)
+            self.assertNotIn("unprivileged-def", subset.stdout)
+            for i in range(len(artifacts)):
+                with self.subTest(missing=i):
+                    self.assertNotEqual(run(artifacts[:i] + artifacts[i+1:]).returncode, 0)
+            self.assertNotEqual(run(["incomplete line"] + artifacts).returncode, 0)
+            self.assertNotEqual(run(artifacts * 2).returncode, 0)
+            (root / "mcp_hookd-222").write_text("#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored;'\n")
+            self.assertNotEqual(run(artifacts).returncode, 0)
+
+    def test_native_exit_zero_requires_clean_logs_and_keeps_filters(self):
+        runner = _load_module("run_tests", "run-tests.py")
+        suite = {"mcp_hookd-111": ["lib"], "mcp_hookd-222": ["bin"],
+                 "acceptance-abc": ["test"], "unprivileged-def": ["test"]}
+        ok = "test result: ok. 1 passed; 0 failed; 0 ignored;\n"
+        zero = ok.replace("1 passed", "0 passed")
+
+        def run_target(command, timeout, env, log_path, handle):
+            if command[0] == "cargo":
+                self.assertEqual(command[:4], ["cargo", "test", "--locked", "--doc"])
+                text = zero
+            else:
+                text = current if command[0] == "acceptance-abc" else ok
+            Path(log_path).write_text(text)
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "test_executables", return_value=suite), \
+                patch.object(runner, "run_target", side_effect=run_target), contextlib.redirect_stdout(io.StringIO()):
+            args = ["run-tests.py", "--log-dir", tmp]
+            with patch.object(sys, "argv", args):
+                current = ok
+                runner.main()
+                for current in ("", zero, ok * 2, ok + "panicked at", "test result: FAILED.\n" + ok,
+                                ok.replace("0 ignored", "1 ignored"), ok.replace("0 failed", "1 failed")):
+                    with self.subTest(log=current), self.assertRaises(SystemExit):
+                        runner.main()
+            with patch.object(sys, "argv", args + ["--only", "acceptance", "--", "filtered"]):
+                current = zero
+                runner.main()
+
+            for flag in ("--list", "--help"):
+                with patch.object(sys, "argv", args + ["--only", "acceptance", "--", flag]):
+                    current = "listing without summary"
+                    runner.main()
+            with patch.object(sys, "argv", args + ["--only", "unprivileged"]), self.assertRaises(SystemExit):
+                runner.main()
 
     def test_run_tests_find_test(self):
         run_tests = CI / "run-tests.py"
@@ -156,6 +201,8 @@ class Tier3Tests(unittest.TestCase):
     def test_centos7_guest_env_and_provision_syntax(self):
         runner = _load_module("run_centos7_kvm_suite", "run-centos7-kvm-suite.py")
         valid = {
+            "release": "CentOS Linux release 7.9.2009 (Core)",
+            "glibc": "glibc 2.17",
             "kernel": "3.10.0-1160.80.1.el7.x86_64",
             "selinux": "Enforcing",
             "df": "Filesystem Type 1K-blocks Used Available Use% Mounted on\n/dev/vda1 xfs 1 1 1 1% /",
@@ -163,6 +210,12 @@ class Tier3Tests(unittest.TestCase):
         }
         self.assertEqual(runner.validate_guest_env(valid), [])
         self.assertTrue(runner.validate_guest_env(dict(valid, selinux="Permissive")))
+        self.assertTrue(runner.validate_guest_env(dict(valid, glibc="glibc 2.18")))
+        self.assertTrue(runner.validate_guest_env(dict(valid, release="CentOS Linux release 7.8.2003 (Core)")))
+        smoke = runner.build_smoke_cmd("/tmp/work", "/tmp/lib")
+        self.assertIn("initialize_native_tls_client", smoke)
+        self.assertIn("SSL_CERT_FILE", smoke)
+        subprocess.run(["bash", "-n"], input=smoke, text=True, check=True)
         res = subprocess.run(
             ["bash", "-n"], input=runner.build_provision_script(), text=True, capture_output=True
         )
@@ -174,6 +227,7 @@ class Tier3Tests(unittest.TestCase):
             "workspace": r"D:\a\mcp-hookd\mcp-hookd",
             "executables": [
                 {"rel_path": "target/debug/deps/mcp_hookd-1111.exe", "kind": ["bin"]},
+                {"rel_path": "target/debug/deps/mcp_hookd-aaaa.exe", "kind": ["lib"]},
                 {"rel_path": "target/debug/deps/acceptance-2222.exe", "kind": ["test"]},
                 {"rel_path": "target/debug/deps/unprivileged-3333.exe", "kind": ["test"]},
             ],
@@ -186,18 +240,41 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("mcp-hookd-ci-win7", script)
         self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
         self.assertIn(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", script)
-        self.assertIn(r"^test result: FAILED\.", script)
-        self.assertIn(r"^test result: ok\. [1-9][0-9]* passed; 0 failed;", script)
+        self.assertIn(r"panicked at|test result: FAILED\.", script)
+        self.assertNotIn("%ps_rc%", script)
+        self.assertIn(r"run.exit.tmp" + '" echo 1', script)
+        self.assertIn("schtasks /delete /tn mcp-hookd-ci-win7 /f || exit 1", script)
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        for exe in manifest["executables"]:
+            reduced = [item for item in manifest["executables"] if item != exe]
+            with self.subTest(missing=exe), self.assertRaises(SystemExit):
+                runner.build_guest_script(dict(manifest, executables=reduced))
 
-        with self.assertRaises(SystemExit):
-            runner.build_guest_script(
-                {
-                    "workspace": r"D:\a\mcp-hookd\mcp-hookd",
-                    "executables": [
-                        {"rel_path": "target/debug/deps/mcp_hookd-1111.exe", "kind": ["bin"]},
-                    ],
-                }
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("ci-test.log", "ci-progress.log", "win7-smoke.log"):
+                (root / name).write_text("completed")
+            (root / "run.exit").write_text("0\n")
+            (root / "ci-unpriv-runner.log").write_text("PASS: unprivileged Windows contract tests passed")
+            ok = "test result: ok. 1 passed; 0 failed; 0 ignored;\n"
+            for name in ("mcp_hookd-1111", "mcp_hookd-aaaa", "acceptance-2222"):
+                (root / f"ci-{name}.log").write_text(ok)
+            contracts = "".join(f"test case_{i} ... ok\n" for i in range(4))
+            unpriv = root / "ci-unprivileged.log"
+            unpriv.write_text(contracts + ok.replace("1 passed", "4 passed"))
+            runner.audit_guest_logs(root, manifest)
+            target = root / "ci-mcp_hookd-aaaa.log"
+            for bad in ("", ok * 2, ok + "panicked at", ok.replace("1 passed", "0 passed")):
+                target.write_text(bad)
+                with self.assertRaises(SystemExit):
+                    runner.audit_guest_logs(root, manifest)
+            target.unlink()
+            with self.assertRaises((FileNotFoundError, SystemExit)):
+                runner.audit_guest_logs(root, manifest)
+            target.write_text(ok)
+            unpriv.write_text(unpriv.read_text().replace("case_0", "win7_ole32_thunk::unit"))
+            with self.assertRaises(SystemExit):
+                runner.audit_guest_logs(root, manifest)
 
     def test_windows_unprivileged_launcher_exit_contract(self):
         ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
@@ -206,10 +283,12 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn("$exitCode = 1", ps1)
         self.assertIn("exit $exitCode", ps1)
         self.assertIn("exit 0", ps1)
-        self.assertIn("^test result: FAILED\\.", ps1)
+        self.assertIn("test result: FAILED\\.", ps1)
         self.assertIn("HOOKD_UNPRIV_SYMLINK_FILE", ps1.replace("${EnvPrefix}", "HOOKD"))
-        self.assertIn("$prevEap = $ErrorActionPreference", ps1)
-        self.assertIn("$ErrorActionPreference = $prevEap", ps1)
+        for required in ("_UNPRIV_SID", "Win32_UserProfile", "Remove-CimInstance", "Win32_UserAccount",
+                         "Assert-Fixture $foreignDir", "Assert-Fixture $stickyDir", "panicked at",
+                         "win7_ole32_thunk::", "/setowner"):
+            self.assertIn(required, ps1)
         self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 
     def test_unix_unprivileged_script_syntax(self):

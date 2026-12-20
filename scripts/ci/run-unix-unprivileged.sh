@@ -221,6 +221,7 @@ ENV_ARGS=(
     "${ENV_PREFIX}_UNPRIV_BIN=$STAGE/bin/$BIN_NAME"
     "${ENV_PREFIX}_UNPRIV_EXPECT_USER=$USER_NAME"
     "${ENV_PREFIX}_UNPRIV_USER=$USER_NAME"
+    "${ENV_PREFIX}_UNPRIV_UID=$USER_UID"
     "${ENV_PREFIX}_UNPRIV_WORK_DIR=$STAGE/work"
     "${ENV_PREFIX}_UNPRIV_FOREIGN_DIR=$STAGE/fixtures/foreign"
     "${ENV_PREFIX}_UNPRIV_FOREIGN_FILE=$STAGE/fixtures/foreign/state.json"
@@ -236,10 +237,10 @@ cd "$STAGE/work"
 set +e
 if command -v su-exec >/dev/null 2>&1; then
     su-exec "$USER_NAME" "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    TEST_RC=$?
 elif command -v runuser >/dev/null 2>&1; then
     runuser -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    TEST_RC=$?
 elif [ "$OS_NAME" = "FreeBSD" ] && command -v su >/dev/null 2>&1; then
     CMD_STR=""
     for arg in "${ENV_ARGS[@]}"; do
@@ -247,10 +248,10 @@ elif [ "$OS_NAME" = "FreeBSD" ] && command -v su >/dev/null 2>&1; then
         CMD_STR="${CMD_STR} '${escaped}'"
     done
     su -m "$USER_NAME" -c "$CMD_STR" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    TEST_RC=$?
 elif command -v sudo >/dev/null 2>&1; then
     sudo -n -u "$USER_NAME" -- "${ENV_ARGS[@]}" 2>&1 | tee "$OUT_LOG"
-    TEST_RC="${PIPESTATUS[0]}"
+    TEST_RC=$?
 else
     echo "FAIL: no supported privilege-drop tool found (su-exec, runuser, su, sudo)" >&2
     exit 1
@@ -262,18 +263,32 @@ if [ -n "$LOG_ABS" ]; then
     cp "$OUT_LOG" "$LOG_ABS"
 fi
 
+for dir in foreign ro sticky; do
+    case "$dir" in
+        foreign) expected=state.json ;;
+        ro) expected=sentinel.txt ;;
+        sticky) expected="" ;;
+    esac
+    entries="$(cd "$STAGE/fixtures/$dir" && find . ! -name . -print)"
+    if [ "$entries" != "${expected:+./$expected}" ]; then
+        echo "FAIL: unexpected contents in $dir: $entries" >&2
+        exit 1
+    fi
+done
+printf 'foreign-sentinel\n' | cmp - "$STAGE/fixtures/foreign/state.json"
+printf 'ro-sentinel\n' | cmp - "$STAGE/fixtures/ro/sentinel.txt"
+
 if [ "$TEST_RC" -ne 0 ]; then
     echo "FAIL: unprivileged test process exited with code $TEST_RC" >&2
     exit 1
 fi
 
-SUMMARY="$(grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' "$OUT_LOG" | tail -n 1 || true)"
-if [ -z "$SUMMARY" ]; then
-    echo "FAIL: missing passing summary line with 0 failed and 0 ignored" >&2
-    exit 1
-fi
-PASSED="$(printf '%s\n' "$SUMMARY" | sed -E 's/^test result: ok\. ([0-9]+) passed;.*/\1/')"
-if [ "$PASSED" -lt "$MIN_PASSED" ]; then
-    echo "FAIL: expected at least $MIN_PASSED passed tests, got $PASSED" >&2
+if ! awk -v min="$MIN_PASSED" '
+    /panicked at|test result: FAILED/ { bad = 1 }
+    /^test result:/ { summaries++ }
+    /^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;/ { passed = $4 }
+    END { exit (bad || summaries != 1 || !passed || passed + 0 < min + 0) }
+' "$OUT_LOG"; then
+    echo "FAIL: expected one clean test summary with at least $MIN_PASSED passed" >&2
     exit 1
 fi
