@@ -224,13 +224,19 @@ try {{
         }}
         Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
         $passedMatch = $false
+        $failedMatch = $false
         foreach ($line in $content) {{
-            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed;') {{
+            if ($line -cmatch '^test result: FAILED\\.') {{
+                $failedMatch = $true
+            }}
+            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed;') {{
                 $passedMatch = $true
-                break
             }}
         }}
-        if ($passedMatch) {{
+        if ($failedMatch -or (-not $passedMatch)) {{
+            Write-LogLine ('FAIL: target ' + $stem + ' did not pass with 0 failed and no FAILED summary')
+            $failed = 1
+        }} else {{
             if ($item.HasBin) {{ $binOk = $true }}
             if ($item.HasTest) {{ $testOk = $true }}
         }}
@@ -260,19 +266,58 @@ try {{
     if ($unprivRc -eq 124) {{
         Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
+    $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
+    $unprivRunnerLines = @()
+    if (Test-Path -LiteralPath $unprivRunnerLog) {{
+        $unprivRunnerLines = @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)
+    }}
+    $unprivLines = @()
     if (Test-Path -LiteralPath $unprivLog) {{
-        foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{
+        $unprivLines = @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)
+        foreach ($line in $unprivLines) {{
             Write-LogLine $line
         }}
     }}
-    if ($unprivRc -ne 0) {{
-        $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
-        if (Test-Path -LiteralPath $unprivRunnerLog) {{
-            foreach ($line in @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)) {{
-                Write-LogLine $line
-            }}
+    $unprivHasPass = $false
+    foreach ($line in $unprivRunnerLines) {{
+        if ($line -cmatch '^PASS: unprivileged Windows contract tests passed') {{
+            $unprivHasPass = $true
+            break
         }}
-        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ')')
+    }}
+    $unprivHasSummary = $false
+    $unprivHasFailed = $false
+    $unprivPassed = 0
+    foreach ($line in $unprivLines) {{
+        if ($line -cmatch '^test result: FAILED\\.') {{
+            $unprivHasFailed = $true
+        }}
+        if ($line -cmatch '^test result: ok\\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;') {{
+            $unprivHasSummary = $true
+            $unprivPassed = [int]$Matches[1]
+        }}
+    }}
+    $unprivFailed = $false
+    if ($unprivRc -ne 0) {{
+        Write-LogLine ('FAIL: Win7 unprivileged contract exited ' + $unprivRc)
+        $unprivFailed = $true
+    }}
+    if (-not $unprivHasPass) {{
+        Write-LogLine 'FAIL: Win7 unprivileged runner missing PASS line'
+        $unprivFailed = $true
+    }}
+    if ($unprivHasFailed) {{
+        Write-LogLine 'FAIL: Win7 unprivileged log contains test result: FAILED.'
+        $unprivFailed = $true
+    }}
+    if ((-not $unprivHasSummary) -or ($unprivPassed -lt {UNPRIV_MIN_PASSED})) {{
+        Write-LogLine ('FAIL: Win7 unprivileged log missing passing summary with >= {UNPRIV_MIN_PASSED} passed, 0 failed, 0 ignored (got ' + $unprivPassed + ')')
+        $unprivFailed = $true
+    }}
+    if ($unprivFailed) {{
+        foreach ($line in $unprivRunnerLines) {{
+            Write-LogLine $line
+        }}
         $failed = 1
     }}
 }} catch {{

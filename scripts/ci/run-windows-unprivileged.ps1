@@ -130,6 +130,7 @@ function Invoke-Cleanup([scriptblock]$operation) {
     }
 }
 
+$exitCode = 0
 try {
     New-Item -ItemType Directory -Path $policyDir | Out-Null
     $policyDirCreated = $true
@@ -179,10 +180,13 @@ try {
     $foreignDir = Join-Path $fixturesDir 'foreign'
     $roDir = Join-Path $fixturesDir 'ro'
     $stickyDir = Join-Path $fixturesDir 'sticky'
+    $symlinkDir = Join-Path $fixturesDir 'symlink'
     $foreignFile = Join-Path $foreignDir 'state.json'
     $roSentinel = Join-Path $roDir 'sentinel.txt'
+    $symlinkReal = Join-Path $symlinkDir 'real.json'
+    $symlinkLink = Join-Path $symlinkDir 'link.json'
 
-    foreach ($dir in @($binDir, $homeDir, $tmpDir, $workDir, $localAppData, $runLogs, $fixturesDir, $foreignDir, $roDir, $stickyDir)) {
+    foreach ($dir in @($binDir, $homeDir, $tmpDir, $workDir, $localAppData, $runLogs, $fixturesDir, $foreignDir, $roDir, $stickyDir, $symlinkDir)) {
         New-Item -ItemType Directory -Path $dir | Out-Null
     }
 
@@ -193,6 +197,7 @@ try {
 
     [System.IO.File]::WriteAllText($foreignFile, "foreign-sentinel`n", $utf8NoBom)
     [System.IO.File]::WriteAllText($roSentinel, "ro-sentinel`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText($symlinkReal, "{}`n", $utf8NoBom)
 
     # Locale-independent SID-based ACLs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators).
     Invoke-Checked 'icacls.exe' @($stage, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):RX") 'icacls stage'
@@ -210,6 +215,9 @@ try {
     Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls ro'
     Invoke-Checked 'icacls.exe' @($roSentinel, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls ro sentinel.txt'
     Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky (deny write)'
+    Invoke-Checked 'icacls.exe' @($symlinkDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls symlink'
+    Invoke-Checked 'icacls.exe' @($symlinkReal, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls symlink real.json'
+    Invoke-Checked 'cmd.exe' @('/d', '/c', "mklink `"$symlinkLink`" `"$symlinkReal`"") 'mklink symlink fixture'
 
     $runPath = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem'
     foreach ($gp in @('C:\Program Files\Git\bin', 'C:\Program Files\Git\usr\bin', 'C:\Program Files\Git\cmd')) {
@@ -234,6 +242,7 @@ try {
         "set `"${EnvPrefix}_UNPRIV_FOREIGN_FILE=$foreignFile`"",
         "set `"${EnvPrefix}_UNPRIV_RO_DIR=$roDir`"",
         "set `"${EnvPrefix}_UNPRIV_STICKY_DIR=$stickyDir`"",
+        "set `"${EnvPrefix}_UNPRIV_SYMLINK_FILE=$symlinkLink`"",
         "cd /d `"$workDir`"",
         "`"$stagedTest`" --test-threads=1 --nocapture > `"$outLog`" 2>&1",
         'set "rc=%ERRORLEVEL%"',
@@ -280,6 +289,9 @@ try {
     $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
     $summaryLine = $null
     foreach ($line in $allLines) {
+        if ($line -match '^test result: FAILED\.') {
+            throw "FAIL: unprivileged Windows test output reported failure: $line"
+        }
         if ($line -match '^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;') {
             $summaryLine = $line
         }
@@ -292,6 +304,9 @@ try {
     if ($passedCount -lt $MinPassed) {
         throw "FAIL: expected at least $MinPassed passed tests, got $passedCount"
     }
+} catch {
+    Write-Output $_.Exception.Message
+    $exitCode = 1
 } finally {
     if ($taskCreated) {
         Invoke-Cleanup {
@@ -334,7 +349,12 @@ try {
     }
 }
 if ($cleanupFailed) {
-    throw "FAIL: unprivileged Windows cleanup failed for $userName"
+    Write-Output "FAIL: unprivileged Windows cleanup failed for $userName"
+    $exitCode = 1
+}
+if ($exitCode -ne 0) {
+    Write-Output "FAIL: unprivileged Windows contract failed (exit $exitCode)"
+    exit $exitCode
 }
 Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
 exit 0

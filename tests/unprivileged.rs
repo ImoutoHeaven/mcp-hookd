@@ -528,20 +528,39 @@ fn permission_denied_and_no_residue() {
         "sticky/denied dir must be rejected"
     );
 
-    // Reject symlink target inside work_dir.
+    // Reject symlink target inside work_dir (or admin-staged fixture on Windows without SeCreateSymbolicLinkPrivilege).
     let sym_dir = work_dir.join("sym-test");
     fs::create_dir_all(&sym_dir).expect("create sym-test dir");
     let sym_real = sym_dir.join("real.json");
     let sym_link = sym_dir.join("link.json");
     fs::write(&sym_real, b"{}").expect("write real target");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&sym_real, &sym_link).expect("create symlink");
+    {
+        std::os::unix::fs::symlink(&sym_real, &sym_link).expect("create symlink");
+        assert!(
+            StateStore::open(sym_link.clone()).is_err(),
+            "symlink target must be rejected"
+        );
+    }
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&sym_real, &sym_link).expect("create symlink");
-    assert!(
-        StateStore::open(sym_link.clone()).is_err(),
-        "symlink target must be rejected"
-    );
+    {
+        match std::os::windows::fs::symlink_file(&sym_real, &sym_link) {
+            Ok(()) => {
+                assert!(
+                    StateStore::open(sym_link.clone()).is_err(),
+                    "symlink target must be rejected"
+                );
+            }
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                let staged_link = require_path_env("HOOKD_UNPRIV_SYMLINK_FILE");
+                assert!(
+                    StateStore::open(staged_link).is_err(),
+                    "pre-staged symlink target must be rejected"
+                );
+            }
+            Err(err) => panic!("create symlink: {err}"),
+        }
+    }
 
     // Reject multi-hardlink target inside work_dir.
     let hl_dir = work_dir.join("hl-test");

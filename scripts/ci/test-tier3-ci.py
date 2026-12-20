@@ -184,6 +184,10 @@ class Tier3Tests(unittest.TestCase):
         self.assertIn(r"target\release\mcp-hookd.exe", script)
         self.assertIn(r"D:\a\mcp-hookd\mcp-hookd\target\debug\deps\unprivileged-3333.exe", script)
         self.assertIn("mcp-hookd-ci-win7", script)
+        self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
+        self.assertIn(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", script)
+        self.assertIn(r"^test result: FAILED\.", script)
+        self.assertIn(r"^test result: ok\. [1-9][0-9]* passed; 0 failed;", script)
 
         with self.assertRaises(SystemExit):
             runner.build_guest_script(
@@ -194,6 +198,17 @@ class Tier3Tests(unittest.TestCase):
                     ],
                 }
             )
+
+    def test_windows_unprivileged_launcher_exit_contract(self):
+        ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertIn("$exitCode = 0", ps1)
+        self.assertIn("} catch {", ps1)
+        self.assertIn("$exitCode = 1", ps1)
+        self.assertIn("exit $exitCode", ps1)
+        self.assertIn("exit 0", ps1)
+        self.assertIn("^test result: FAILED\\.", ps1)
+        self.assertIn("HOOKD_UNPRIV_SYMLINK_FILE", ps1.replace("${EnvPrefix}", "HOOKD"))
+        self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 
     def test_unix_unprivileged_script_syntax(self):
         script = CI / "run-unix-unprivileged.sh"
