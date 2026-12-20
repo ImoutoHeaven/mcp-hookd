@@ -89,6 +89,7 @@ $taskName = "unpriv-task-$hex"
 $stage = "C:\unpriv-$hex"
 $policyDir = Join-Path $env:TEMP "unpriv-pol-$hex"
 
+$useScheduledTask = [Environment]::OSVersion.Version -lt [Version]'6.2'
 $userCreated = $false
 $userSid = ''
 $taskCreated = $false
@@ -203,8 +204,6 @@ function Invoke-Cleanup([scriptblock]$operation) {
 
 $exitCode = 0
 try {
-    New-Item -ItemType Directory -Path $policyDir | Out-Null
-    $policyDirCreated = $true
     New-Item -ItemType Directory -Path $stage | Out-Null
     $stageCreated = $true
 
@@ -224,23 +223,27 @@ try {
         }
     }
 
-    Invoke-Checked 'secedit.exe' @('/export', '/areas', 'USER_RIGHTS', '/cfg', $origInf) 'secedit /export'
-    $infLines = [System.IO.File]::ReadAllLines($origInf, [System.Text.Encoding]::Unicode)
-    foreach ($line in $infLines) {
-        if ($line -match '^\s*SeBatchLogonRight\s*=\s*(.*)$') {
-            $origBatchValue = $Matches[1].Trim()
-            break
+    if ($useScheduledTask) {
+        New-Item -ItemType Directory -Path $policyDir | Out-Null
+        $policyDirCreated = $true
+        Invoke-Checked 'secedit.exe' @('/export', '/areas', 'USER_RIGHTS', '/cfg', $origInf) 'secedit /export'
+        $infLines = [System.IO.File]::ReadAllLines($origInf, [System.Text.Encoding]::Unicode)
+        foreach ($line in $infLines) {
+            if ($line -match '^\s*SeBatchLogonRight\s*=\s*(.*)$') {
+                $origBatchValue = $Matches[1].Trim()
+                break
+            }
         }
+        if ($origBatchValue -ne '') {
+            $newBatchValue = "$origBatchValue,*$userSid"
+        } else {
+            $newBatchValue = "*$userSid"
+        }
+        Write-MinimalBatchInf -path $grantInf -value $newBatchValue
+        Write-MinimalBatchInf -path $restoreInf -value $origBatchValue
+        $policyModified = $true
+        Invoke-Checked 'secedit.exe' @('/configure', '/db', $seceditDb, '/cfg', $grantInf, '/areas', 'USER_RIGHTS') 'secedit /configure (grant)'
     }
-    if ($origBatchValue -ne '') {
-        $newBatchValue = "$origBatchValue,*$userSid"
-    } else {
-        $newBatchValue = "*$userSid"
-    }
-    Write-MinimalBatchInf -path $grantInf -value $newBatchValue
-    Write-MinimalBatchInf -path $restoreInf -value $origBatchValue
-    $policyModified = $true
-    Invoke-Checked 'secedit.exe' @('/configure', '/db', $seceditDb, '/cfg', $grantInf, '/areas', 'USER_RIGHTS') 'secedit /configure (grant)'
 
     $binDir = Join-Path $stage 'bin'
     $homeDir = Join-Path $stage 'home'
@@ -294,7 +297,7 @@ try {
     }
     Invoke-Checked 'cmd.exe' @('/d', '/c', "mklink `"$symlinkLink`" `"$symlinkReal`"") 'mklink symlink fixture'
 
-    $runPath = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem'
+    $runPath = 'C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0'
     foreach ($gp in @('C:\Program Files\Git\bin', 'C:\Program Files\Git\usr\bin', 'C:\Program Files\Git\cmd')) {
         if (Test-Path -LiteralPath $gp) {
             $runPath = "$gp;$runPath"
@@ -321,27 +324,69 @@ try {
         "set `"${EnvPrefix}_UNPRIV_RO_DIR=$roDir`"",
         "set `"${EnvPrefix}_UNPRIV_STICKY_DIR=$stickyDir`"",
         "set `"${EnvPrefix}_UNPRIV_SYMLINK_FILE=$symlinkLink`"",
-        "cd /d `"$workDir`"",
+        "cd /d `"$workDir`" || exit /b 1",
         "`"$stagedTest`" --test-threads=1 --nocapture > `"$outLog`" 2>&1",
         'set "rc=%ERRORLEVEL%"',
         ">`"$exitTmp`" echo %rc%",
-        "move /Y `"$exitTmp`" `"$exitFile`" >nul"
+        "move /Y `"$exitTmp`" `"$exitFile`" >nul || exit /b 1",
+        'exit /b %rc%'
     )
     [System.IO.File]::WriteAllText($cmdPath, (($cmdLines -join "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
     Invoke-Checked 'icacls.exe' @($cmdPath, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):RX") 'icacls run.cmd'
 
-    Invoke-Checked 'schtasks.exe' @('/create', '/tn', $taskName, '/tr', $cmdPath, '/sc', 'once', '/st', '00:00', '/ru', $userName, '/rp', $password, '/f') 'schtasks /create'
-    $taskCreated = $true
-    Invoke-Checked 'schtasks.exe' @('/run', '/tn', $taskName) 'schtasks /run'
+    if ($useScheduledTask) {
+        Invoke-Checked 'schtasks.exe' @('/create', '/tn', $taskName, '/tr', $cmdPath, '/sc', 'once', '/st', '00:00', '/ru', $userName, '/rp', $password, '/f') 'schtasks /create'
+        $taskCreated = $true
+        Invoke-Checked 'schtasks.exe' @('/run', '/tn', $taskName) 'schtasks /run'
 
-    for ($waited = 0; ($waited -lt 300) -and (-not (Test-Path -LiteralPath $exitFile)); $waited += 2) {
-        Start-Sleep -Seconds 2
-    }
-    $timedOut = -not (Test-Path -LiteralPath $exitFile)
-    if ($timedOut) {
-        Invoke-Cleanup {
-            $ErrorActionPreference = 'SilentlyContinue'
-            & taskkill.exe /F /T /FI $userFilter /IM unpriv-test.exe 2>&1 | Out-Null
+        for ($waited = 0; ($waited -lt 300) -and (-not (Test-Path -LiteralPath $exitFile)); $waited += 2) {
+            Start-Sleep -Seconds 2
+        }
+        $timedOut = -not (Test-Path -LiteralPath $exitFile)
+        if ($timedOut) {
+            Invoke-Cleanup {
+                $ErrorActionPreference = 'SilentlyContinue'
+                & taskkill.exe /F /T /FI $userFilter /IM unpriv-test.exe 2>&1 | Out-Null
+            }
+        }
+    } else {
+        $secret = ConvertTo-SecureString -String $password -AsPlainText -Force
+        $process = New-Object System.Diagnostics.Process
+        try {
+            $start = New-Object System.Diagnostics.ProcessStartInfo
+            $start.UseShellExecute = $false
+            $start.LoadUserProfile = $false
+            $start.CreateNoWindow = $true
+            $start.UserName = $userName
+            $start.Domain = $env:COMPUTERNAME
+            $start.Password = $secret
+            $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $start.Arguments = "/d /c $cmdPath"
+            $start.WorkingDirectory = $stage
+
+            # Start with system paths and the test identity. run.cmd sets the fixture paths.
+            $start.EnvironmentVariables.Clear()
+            foreach ($name in @('SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'COMPUTERNAME',
+                               'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
+                               'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'PUBLIC')) {
+                $value = [Environment]::GetEnvironmentVariable($name)
+                if ($value) { $start.EnvironmentVariables[$name] = $value }
+            }
+            $start.EnvironmentVariables['USERNAME'] = $userName
+            $start.EnvironmentVariables['USERDOMAIN'] = $env:COMPUTERNAME
+            $start.EnvironmentVariables['PATH'] = $runPath
+            $start.EnvironmentVariables['APPDATA'] = $homeDir
+            $process.StartInfo = $start
+            if (-not $process.Start()) { throw 'FAIL: cannot start standard-account process' }
+            $timedOut = -not $process.WaitForExit(300000)
+            if ($timedOut) {
+                Invoke-Checked 'taskkill.exe' @('/F', '/T', '/FI', $userFilter, '/PID', $process.Id) 'stop test process tree'
+                if (-not $process.WaitForExit(10000)) { throw 'FAIL: test process did not exit' }
+            }
+            $launcherExit = $process.ExitCode
+        } finally {
+            $process.Dispose()
+            $secret.Dispose()
         }
     }
     $allLines = @([System.IO.File]::ReadAllLines($outLog))
@@ -354,13 +399,16 @@ try {
     Assert-Fixture $stickyDir '' ''
 
     if ($timedOut) {
-        throw "FAIL: unprivileged scheduled task did not finish within 300s"
+        throw "FAIL: unprivileged test did not finish within 300s"
     }
 
     $exitText = [System.IO.File]::ReadAllText($exitFile)
     $rc = 0
     if ((-not ($exitText -match '\A(-?[0-9]+)\r?\n\z')) -or (-not [int]::TryParse($Matches[1], [ref]$rc))) {
         throw "FAIL: invalid exit code in $exitFile"
+    }
+    if ((-not $useScheduledTask) -and ($launcherExit -ne $rc)) {
+        throw "FAIL: process exit $launcherExit differs from test exit $rc"
     }
     if ($rc -ne 0) {
         throw "FAIL: unprivileged Windows run exited with code $rc"

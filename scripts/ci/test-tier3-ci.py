@@ -295,6 +295,23 @@ class Tier3Tests(unittest.TestCase):
             self.assertIn(required, ps1)
         self.assertNotIn('throw "FAIL: unprivileged Windows cleanup failed', ps1)
 
+    def test_windows_profile_free_launch_and_win7_policy(self):
+        ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        setup, policy, launch = ps1.split("    if ($useScheduledTask) {")
+        self.assertIn("[Environment]::OSVersion.Version -lt [Version]'6.2'", setup)
+        self.assertNotIn("Invoke-Checked 'secedit.exe'", setup)
+        self.assertIn("secedit /configure (grant)", policy.split("\n    }", 1)[0])
+        self.assertIn("if ($policyModified) {", launch)
+        self.assertIn("secedit /configure (restore)", launch.split("if ($policyModified) {")[1])
+        self.assertIn("schtasks /run", launch.split("\n    } else {", 1)[0])
+        self.assertIn("exit /b %rc%", policy)
+        for required in ("System.Diagnostics.ProcessStartInfo", ".LoadUserProfile = $false",
+                         ".UseShellExecute = $false", ".UserName = $userName",
+                         ".WaitForExit(300000)", ".WaitForExit(10000)", "$launcherExit -ne $rc",
+                         "$process.Dispose()", "$secret.Dispose()", "$start.EnvironmentVariables.Clear()"):
+            self.assertIn(required, ps1)
+        self.assertNotIn("reg.exe unload", ps1.lower())
+
     def test_unix_unprivileged_script_syntax(self):
         script = CI / "run-unix-unprivileged.sh"
         res = subprocess.run(["bash", "-n", str(script)], text=True, capture_output=True)
