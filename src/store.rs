@@ -222,7 +222,11 @@ impl StoreHandle {
             loop {
                 let (has_work, immediate, shutdown) = {
                     let buf = worker_pending.lock().unwrap_or_else(|p| p.into_inner());
-                    (buf.latest.is_some(), buf.flush_requested, buf.shutdown)
+                    (
+                        buf.latest.is_some(),
+                        buf.flush_requested,
+                        buf.shutdown || status_tx.is_closed(),
+                    )
                 };
 
                 if !has_work {
@@ -232,7 +236,10 @@ impl StoreHandle {
                         let _ = status_tx.send(st);
                         break;
                     }
-                    worker_notify.notified().await;
+                    tokio::select! {
+                        () = worker_notify.notified() => {}
+                        () = status_tx.closed() => {}
+                    }
                     continue;
                 }
 
@@ -240,6 +247,7 @@ impl StoreHandle {
                     tokio::select! {
                         () = tokio::time::sleep(debounce) => {}
                         () = worker_flush_notify.notified() => {}
+                        () = status_tx.closed() => {}
                     }
                 }
 
@@ -1859,6 +1867,42 @@ mod tests {
         let err = store.save(&PersistedState::empty()).unwrap_err();
         assert!(err.contains("High Mandatory Integrity Label"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn last_handle_drop_stops_writer_and_flushes_pending_state() {
+        enum Writer {
+            Idle,
+            Notified,
+            Debouncing,
+        }
+        for phase in [Writer::Idle, Writer::Notified, Writer::Debouncing] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("state/subscriptions.json");
+            let (store, _) = StateStore::open(path.clone()).unwrap();
+            let handle = StoreHandle::spawn_with_debounce(store, Duration::from_secs(3600));
+            let writer = handle.writer.lock().await.take().unwrap();
+            let last = handle.clone();
+            drop(handle);
+            tokio::task::yield_now().await;
+            assert!(!writer.is_finished());
+            let mut state = PersistedState::empty();
+            if !matches!(phase, Writer::Idle) {
+                state
+                    .subscriptions
+                    .push(sample_subscription("last", 1_700_000_020));
+                last.mark_dirty(state.clone());
+                if matches!(phase, Writer::Debouncing) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            drop(last);
+            tokio::time::timeout(Duration::from_secs(5), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(StateStore::open(path).unwrap().1, state);
+        }
     }
 
     #[tokio::test]

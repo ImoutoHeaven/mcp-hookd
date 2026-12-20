@@ -1761,6 +1761,13 @@ impl HookdEngine {
         }
     }
 
+    pub(crate) fn force_shutdown(&self) {
+        if !self.shutdown_result.initialized() {
+            self.begin_shutdown();
+            self.force_stop.cancel();
+        }
+    }
+
     pub async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<(), String> {
         self.begin_shutdown();
         self.shutdown_result
@@ -2266,6 +2273,10 @@ impl HookdEngine {
         });
     }
 
+    fn below_outbox_half_capacity(&self, len: usize) -> bool {
+        len < self.quotas.max_outbox_per_sub.div_ceil(2)
+    }
+
     async fn run_delivery_worker(self: Arc<Self>, sub: Arc<SubRuntime>) {
         let mut cancel_rx = sub.cancel_tx.subscribe();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -2307,7 +2318,7 @@ impl HookdEngine {
                         state.outbox.pop_front();
                         state.safe_cursor = Some(cursor);
                         state.bootstrap_since_ms = None;
-                        state.outbox.len() < self.quotas.max_outbox_per_sub / 2
+                        self.below_outbox_half_capacity(state.outbox.len())
                     };
                     self.mark_state_dirty();
                     if notify_space {
@@ -2330,7 +2341,7 @@ impl HookdEngine {
                         st.safe_cursor = Some(cursor);
                         st.bootstrap_since_ms = None;
                         st.pending_truncated_for_refresh = true;
-                        st.outbox.len() < self.quotas.max_outbox_per_sub / 2
+                        self.below_outbox_half_capacity(st.outbox.len())
                     };
                     self.mark_state_dirty();
                     if should_notify_space {
@@ -2472,47 +2483,9 @@ impl HookdEngine {
             };
             drop(permit);
 
-            match outcome {
-                DeliveryOutcome::Success => {
-                    let (dirty, notify_space) = {
-                        let mut st = sub.state.lock().unwrap_or_else(|p| p.into_inner());
-                        st.consecutive_failures = 0;
-                        st.first_failure_at = None;
-                        st.last_error = None;
-                        st.outbox.pop_front();
-                        let mut dirty = false;
-                        if let Some(ref c) = advance_cursor {
-                            st.safe_cursor = Some(c.clone());
-                            st.bootstrap_since_ms = None;
-                            dirty = true;
-                        }
-                        (dirty, st.outbox.len() < self.quotas.max_outbox_per_sub / 2)
-                    };
-                    if dirty {
-                        self.mark_state_dirty();
-                    }
-                    if notify_space {
-                        sub.space_notify.notify_one();
-                    }
-                    return true;
-                }
-                DeliveryOutcome::PermanentDrop(reason) => {
-                    let notify_space = {
-                        let mut st = sub.state.lock().unwrap_or_else(|p| p.into_inner());
-                        st.last_error = Some(reason);
-                        st.outbox.pop_front();
-                        if let Some(ref c) = advance_cursor {
-                            st.safe_cursor = Some(c.clone());
-                            st.bootstrap_since_ms = None;
-                        }
-                        st.outbox.len() < self.quotas.max_outbox_per_sub / 2
-                    };
-                    self.mark_state_dirty();
-                    if notify_space {
-                        sub.space_notify.notify_one();
-                    }
-                    return true;
-                }
+            let last_error = match outcome {
+                DeliveryOutcome::Success => None,
+                DeliveryOutcome::PermanentDrop(reason) => Some(reason),
                 DeliveryOutcome::Transient(reason) => {
                     let mut became_suspended = false;
                     let mut exhausted_drop = false;
@@ -2542,7 +2515,7 @@ impl HookdEngine {
                                 st.bootstrap_since_ms = None;
                             }
                             exhausted_drop = true;
-                            notify_space = st.outbox.len() < self.quotas.max_outbox_per_sub / 2;
+                            notify_space = self.below_outbox_half_capacity(st.outbox.len());
                         }
                     }
 
@@ -2569,8 +2542,31 @@ impl HookdEngine {
                         _ = shutdown_rx.changed() => return false,
                         () = self.subscription_expired(sub) => return false,
                     }
+                    continue;
                 }
+            };
+            let (dirty, notify_space) = {
+                let mut st = sub.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.consecutive_failures = 0;
+                st.first_failure_at = None;
+                // A retryable 429 and a permanent 410 share the same in-memory error.
+                let dirty =
+                    last_error.is_some() || st.last_error.is_some() || advance_cursor.is_some();
+                st.last_error = last_error;
+                st.outbox.pop_front();
+                if let Some(cursor) = advance_cursor {
+                    st.safe_cursor = Some(cursor);
+                    st.bootstrap_since_ms = None;
+                }
+                (dirty, self.below_outbox_half_capacity(st.outbox.len()))
+            };
+            if dirty {
+                self.mark_state_dirty();
             }
+            if notify_space {
+                sub.space_notify.notify_one();
+            }
+            return true;
         }
     }
 
@@ -2707,7 +2703,7 @@ impl HookdEngine {
                         backpressure_paused = true;
                     }
                     if backpressure_paused {
-                        if len < self.quotas.max_outbox_per_sub / 2 && pool_used < pool_limit {
+                        if self.below_outbox_half_capacity(len) && pool_used < pool_limit {
                             backpressure_paused = false;
                             false
                         } else {
@@ -3407,7 +3403,7 @@ impl HookdEngine {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut attempt: u32 = 0;
 
-        while !pending_refs.is_empty() {
+        while !pending_refs.is_empty() && !*shutdown_rx.borrow() {
             let delay = Duration::from_secs(1u64 << attempt.min(5));
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
@@ -3497,18 +3493,24 @@ impl HookdEngine {
             .unwrap_or(Duration::from_secs(5));
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
-        loop {
+        let weak = Arc::downgrade(&self);
+        drop(self);
+
+        while !*shutdown_rx.borrow() {
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
                 _ = shutdown_rx.changed() => return,
             }
 
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
             let now = unix_now();
             let mut expired_subs = Vec::new();
             let mut dirty = false;
 
             {
-                let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                let mut rt = engine.runtime.lock().unwrap_or_else(|p| p.into_inner());
                 let keys_to_remove: Vec<SubscriptionKey> = rt
                     .subscriptions
                     .iter()
@@ -3529,20 +3531,20 @@ impl HookdEngine {
                 }
 
                 let ve_before = rt.verified_endpoints.len();
-                let ve_ret = self.quotas.verified_retention_secs;
+                let ve_ret = engine.quotas.verified_retention_secs;
                 rt.verified_endpoints
                     .retain(|_, ts| ts.saturating_add(ve_ret) > now);
                 if rt.verified_endpoints.len() != ve_before {
                     dirty = true;
                 }
 
-                let dd_ret = self.quotas.dedup_retention_secs;
+                let dd_ret = engine.quotas.dedup_retention_secs;
                 rt.dedup
                     .retain(|_, v| v.inserted_at.saturating_add(dd_ret) > now);
             }
 
             {
-                let mut rl = self.verify_rate.lock().unwrap_or_else(|p| p.into_inner());
+                let mut rl = engine.verify_rate.lock().unwrap_or_else(|p| p.into_inner());
                 rl.prune_expired(Instant::now());
             }
 
@@ -3555,12 +3557,12 @@ impl HookdEngine {
                 sub.cancel_all();
             }
             if dirty {
-                self.mark_state_dirty();
+                engine.mark_state_dirty();
             }
 
-            if let Some(ref client) = self.auth_client {
+            if let Some(ref client) = engine.auth_client {
                 let ref_groups: HashMap<String, Vec<Arc<SubRuntime>>> = {
-                    let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                    let rt = engine.runtime.lock().unwrap_or_else(|p| p.into_inner());
                     let mut map: HashMap<String, Vec<Arc<SubRuntime>>> = HashMap::new();
                     for sub in rt.subscriptions.values() {
                         let st = sub.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3585,13 +3587,13 @@ impl HookdEngine {
                                     scopes_subset(&state.granted_scopes, &checked.scopes)
                                 };
                                 if !ok {
-                                    self.revoke_subscription(&sub, Some(&aref), true);
+                                    engine.revoke_subscription(&sub, Some(&aref), true);
                                 }
                             }
                         }
                         AuthCheckOutcome::Inactive => {
                             for sub in subs {
-                                self.revoke_subscription(&sub, Some(&aref), true);
+                                engine.revoke_subscription(&sub, Some(&aref), true);
                             }
                         }
                         AuthCheckOutcome::TransientError(_) => {}
@@ -4165,6 +4167,52 @@ mod tests {
         let persisted: PersistedState =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert!(persisted.verified_endpoints.is_empty());
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sleeping_maintenance_does_not_keep_an_idle_engine_alive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let quotas = test_quotas();
+        let engine = HookdEngine::new(
+            base_config(
+                dir.path().join("state/subs.json"),
+                Profile::Sep3415,
+                None,
+                None,
+                None,
+            ),
+            quotas.clone(),
+            MemoryPools::from_quotas(&quotas),
+            None,
+        )
+        .await
+        .unwrap();
+        let weak = Arc::downgrade(&engine);
+        let tasks = engine.tasks.clone();
+        tasks.close();
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(3), tasks.wait())
+            .await
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_recovery_skips_backoff_if_already_shutting_down() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, _) = delegated_refresh_fixture(
+            dir.path().join("state/subs.json"),
+            Url::parse("http://127.0.0.1:8080/check").unwrap(),
+        )
+        .await;
+        engine.begin_shutdown();
+        tokio::time::timeout(
+            Duration::ZERO,
+            Arc::clone(&engine).run_startup_auth_recovery(HashSet::from(["ref-a".into()])),
+        )
+        .await
+        .unwrap();
         engine.shutdown().await.unwrap();
     }
 
@@ -5752,14 +5800,14 @@ mod tests {
 
     #[tokio::test]
     async fn permanent_drop_410_and_transient_backoff_suspend() {
-        let mode = Arc::new(AtomicUsize::new(0)); // 0 = return 410 once then 200; 1 = always 500
+        let mode = Arc::new(AtomicUsize::new(0)); // 0 = return 429, 410, then 200; 1 = always 500
         let mode_cb = Arc::clone(&mode);
-        let delivered_410 = Arc::new(AtomicUsize::new(0));
-        let d410 = Arc::clone(&delivered_410);
+        let drop_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&drop_attempts);
 
         let cb = spawn_tls_callback(move |_headers, body| {
             let mode_cb = Arc::clone(&mode_cb);
-            let d410 = Arc::clone(&d410);
+            let attempts = Arc::clone(&attempts);
             async move {
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 if v["type"] == "verification" {
@@ -5768,7 +5816,9 @@ mod tests {
                 }
                 if mode_cb.load(Ordering::SeqCst) == 0 {
                     if v["eventId"] == "evt_drop_410" {
-                        d410.fetch_add(1, Ordering::SeqCst);
+                        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return (StatusCode::TOO_MANY_REQUESTS, b"err".to_vec());
+                        }
                         return (StatusCode::GONE, b"{}".to_vec());
                     }
                     return (StatusCode::OK, b"{}".to_vec());
@@ -5790,6 +5840,7 @@ mod tests {
             None,
         );
         let mut quotas = test_quotas();
+        quotas.max_outbox_per_sub = 1;
         quotas.suspend_failure_count = 3;
         quotas.suspend_min_duration_secs = 0;
 
@@ -5820,7 +5871,16 @@ mod tests {
             .await
             .unwrap();
 
-        // 410 drops single event without retry; next event succeeds.
+        let sub = engine
+            .runtime
+            .lock()
+            .unwrap()
+            .subscriptions
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        // The retry ends with a 410. It must break the transient failure streak.
         let b1 = json!({
             "eventId": "evt_drop_410",
             "name": "ci.build_failed",
@@ -5834,11 +5894,31 @@ mod tests {
         })
         .to_string();
         engine.ingest_event(0, b1.as_bytes()).await.unwrap();
-        engine.ingest_event(0, b2.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sub.space_notify.notified())
+            .await
+            .unwrap();
+        {
+            let st = sub.state.lock().unwrap();
+            assert_eq!(st.consecutive_failures, 0);
+            assert!(st.first_failure_at.is_none());
+        }
+        engine.store.flush().await.unwrap();
+        let (_, saved) = StateStore::open(engine.config.state_path.clone()).unwrap();
+        assert_eq!(
+            saved.subscriptions[0].last_error,
+            Some(CallbackErrorReason::Http4xx)
+        );
 
-        let captured = wait_for_captured(&cb.captured, 3).await;
-        assert_eq!(delivered_410.load(Ordering::SeqCst), 1);
-        let last: Value = serde_json::from_slice(&captured[2].body).unwrap();
+        engine.ingest_event(0, b2.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sub.space_notify.notified())
+            .await
+            .unwrap();
+        engine.store.flush().await.unwrap();
+        let (_, saved) = StateStore::open(engine.config.state_path.clone()).unwrap();
+        assert_eq!(saved.subscriptions[0].last_error, None);
+        let captured = wait_for_captured(&cb.captured, 4).await;
+        assert_eq!(drop_attempts.load(Ordering::SeqCst), 2);
+        let last: Value = serde_json::from_slice(&captured[3].body).unwrap();
         assert_eq!(last["eventId"], "evt_ok_after_410");
         assert!(!engine.snapshot_state().subscriptions[0].suspended);
 
@@ -7204,6 +7284,7 @@ mod tests {
         );
         let mut quotas = test_quotas();
         quotas.outbox_byte_budget = 1024;
+        quotas.max_outbox_per_sub = 1;
         let engine = HookdEngine::new(
             config,
             quotas.clone(),
@@ -7234,9 +7315,20 @@ mod tests {
             sub.state.lock().unwrap().ingest_cursor.as_deref(),
             Some("c0")
         );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while poll_count.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(other_subscription_bytes);
+        tokio::time::timeout(Duration::from_secs(5), sub.outbox_notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(sub.state.lock().unwrap().outbox.len(), 1);
         cancel.send_replace(true);
         worker.await.unwrap();
-        drop(other_subscription_bytes);
         engine.shutdown().await.unwrap();
         upstream_task.abort();
     }

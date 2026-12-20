@@ -238,6 +238,8 @@ struct ServerState {
     legacy_sessions: Mutex<LegacySessionStore>,
 }
 
+/// Dropping the server cancels outstanding work. Await [`Self::shutdown`] to
+/// drain requests and wait for the final state to reach disk.
 pub struct RunningServer {
     bound_addr: SocketAddr,
     engine: Arc<HookdEngine>,
@@ -245,6 +247,14 @@ pub struct RunningServer {
     force_cancel: CancellationToken,
     accept_task: JoinHandle<()>,
     conn_tracker: TaskTracker,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.force_cancel.cancel();
+        self.engine.force_shutdown();
+    }
 }
 
 impl RunningServer {
@@ -257,12 +267,12 @@ impl RunningServer {
     }
 
     /// Stop new work, drain HTTP until the shared deadline, then persist the engine.
-    pub async fn shutdown(self) -> Result<(), String> {
+    pub async fn shutdown(mut self) -> Result<(), String> {
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(self.engine.quotas().drain_timeout_secs);
         self.engine.begin_shutdown();
         self.cancel.cancel();
-        let _ = self.accept_task.await;
+        let _ = (&mut self.accept_task).await;
         self.conn_tracker.close();
         if tokio::time::timeout_at(deadline, self.conn_tracker.wait())
             .await
@@ -4036,6 +4046,79 @@ fn full_body(bytes: Bytes) -> RespBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn idle_server(path: &Path) -> RunningServer {
+        let config = Config::parse_json_with_env(
+            &json!({
+                "listen": "127.0.0.1:0",
+                "state_path": path,
+                "profile": "sep3415",
+                "inbound_tokens": ["inbound_secret_token_01"],
+                "upstream": {"url": "http://127.0.0.1:8080/mcp"}
+            })
+            .to_string(),
+            |_| None,
+        )
+        .unwrap();
+        start_server(config, QuotaConfig::default(), None)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_server_or_shutdown_releases_listener_and_engine() {
+        enum Exit {
+            Drop,
+            Unpolled,
+            Draining,
+        }
+        for exit in [Exit::Drop, Exit::Unpolled, Exit::Draining] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let server = idle_server(&dir.path().join("state/subs.json")).await;
+            let engine = Arc::downgrade(server.engine());
+            let listener = server.accept_task.abort_handle();
+            let force = server.force_cancel.clone();
+            match exit {
+                Exit::Drop => drop(server),
+                Exit::Unpolled => drop(server.shutdown()),
+                Exit::Draining => {
+                    let tracker = server.conn_tracker.clone();
+                    let _connection = tracker.token();
+                    let stopping = tokio::spawn(server.shutdown());
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !tracker.is_closed() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    stopping.abort();
+                    assert!(stopping.await.unwrap_err().is_cancelled());
+                }
+            }
+            assert!(force.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !listener.is_finished() || engine.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_shutdown_drains_maintenance_and_flushes_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state/subs.json");
+        let server = idle_server(&path).await;
+        tokio::time::timeout(Duration::from_secs(3), server.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(path.is_file());
+        crate::store::StateStore::open(path).unwrap();
+    }
 
     #[test]
     fn bearer_scheme_accepts_case_and_space_variants() {
