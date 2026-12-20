@@ -64,10 +64,13 @@ class Tier3Tests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(res.stdout.count("test result: ok."), 3)
             self.assertNotIn("unprivileged-def", res.stdout)
-            subset = run(artifacts, "--exclude-test", "acceptance")
-            self.assertEqual(subset.returncode, 0)
-            self.assertEqual(subset.stdout.count("test result: ok."), 2)
-            self.assertNotIn("unprivileged-def", subset.stdout)
+            for excluded, remaining in (("acceptance", 2), ("mcp_hookd", 1)):
+                with self.subTest(excluded=excluded):
+                    subset = run(artifacts, "--exclude-test", excluded)
+                    self.assertNotEqual(subset.returncode, 0)
+                    self.assertIn("binary unit and integration tests", subset.stdout)
+                    self.assertEqual(subset.stdout.count("test result: ok."), remaining)
+                    self.assertNotIn("unprivileged-def", subset.stdout)
             for i in range(len(artifacts)):
                 with self.subTest(missing=i):
                     self.assertNotEqual(run(artifacts[:i] + artifacts[i+1:]).returncode, 0)

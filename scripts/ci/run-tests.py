@@ -305,6 +305,11 @@ def main():
         log_paths = []
         failures = []
 
+        if options.prebuilt:
+            kinds = {kind for path in chosen for kind in every[path]}
+            if not {"bin", "test"} <= kinds:
+                failures.append("prebuilt suite must include binary unit and integration tests after exclusions")
+
         for path in chosen:
             log_path = os.path.join(options.log_dir, f"ci-{stem_of(path)}.log")
             log_paths.append(log_path)
