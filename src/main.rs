@@ -1,3 +1,6 @@
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+mod win7_ole32_thunk;
+
 use clap::{Parser, Subcommand};
 use mcp_hookd::config::Config;
 use mcp_hookd::emit::{DEFAULT_INGEST_URL, EmitOptions, OnInvalid, run_emit};

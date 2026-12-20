@@ -8,6 +8,10 @@ description = "Webhook subscription, verification, ingest, and delivery daemon f
 repository = "https://github.com/ImoutoHeaven/mcp-hookd"
 readme = "README.md"
 
+[features]
+default = []
+legacy-windows = []
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
@@ -38,7 +42,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
 rcgen = "0.13"

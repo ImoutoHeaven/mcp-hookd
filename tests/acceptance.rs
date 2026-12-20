@@ -1,5 +1,9 @@
 //! End-to-end acceptance tests covering spec §8 items 1-4 over loopback mocks.
 
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use bytes::Bytes;
